@@ -4,6 +4,10 @@ This file records notable changes to Multi-Database Load Tester. The project ver
 
 ## [Unreleased]
 
+### Changed
+
+- Restored the Korean project README as `README_ko.md`. `README.md` remains the English entry point, and Korean documents use the `_ko.md` suffix.
+
 ## [0.2.9] - 2026-12-07
 
 ### Cross-DB Physical I/O Profiles

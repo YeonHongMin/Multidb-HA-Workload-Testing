@@ -2,7 +2,7 @@
 
 High-performance multi-threaded database load testing tool supporting Oracle, PostgreSQL, MySQL, SQL Server, Tibero, IBM DB2, and SingleStore (HikariCP-based)
 
-[Documentation](docs/README.md) · [한국어 안내](docs/guides/readme-ko.md) · [User Manual](docs/guides/user-manual.md) · [API Reference](docs/reference/api.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Changelog](CHANGELOG.md)
+[Documentation](docs/README.md) · [한국어 안내](README_ko.md) · [User Manual](docs/guides/user-manual.md) · [API Reference](docs/reference/api.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Changelog](CHANGELOG.md)
 
 ## Key Features
 
@@ -1101,7 +1101,8 @@ No warmup period. Test duration: 60 seconds
 
 ```
 .
-├── README.md                          # This file
+├── README.md                          # English project entry point
+├── README_ko.md                       # Korean project entry point
 ├── CHANGELOG.md                       # Release history
 ├── docs/                              # Documentation hub
 │   ├── planning/                      # Requirements, conventions, tasks, measurements
