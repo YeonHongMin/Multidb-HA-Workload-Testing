@@ -13,42 +13,43 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/**
- * 테스트 결과 내보내기
- */
 public class ResultExporter {
     private static final Logger logger = LoggerFactory.getLogger(ResultExporter.class);
     private static final Gson gson = new GsonBuilder().setPrettyPrinting().create();
 
-    /**
-     * CSV 형식으로 내보내기
-     */
     public static void exportCsv(String filepath, Map<String, Object> stats,
-                                  List<Map<String, Object>> timeSeries,
-                                  Map<String, Object> config) {
+                                 List<Map<String, Object>> timeSeries,
+                                 Map<String, Object> config,
+                                 Map<String, Map<String, Object>> perTableStatistics) {
         try (PrintWriter writer = new PrintWriter(new FileWriter(filepath))) {
-            // 설정 정보
             writer.println("# Configuration");
             for (Map.Entry<String, Object> entry : config.entrySet()) {
                 writer.println("# " + entry.getKey() + "," + entry.getValue());
             }
             writer.println();
 
-            // 최종 통계
             writer.println("# Final Statistics");
             for (Map.Entry<String, Object> entry : stats.entrySet()) {
                 writer.println("# " + entry.getKey() + "," + entry.getValue());
             }
             writer.println();
 
-            // 시계열 데이터
+            if (!perTableStatistics.isEmpty()) {
+                writer.println("# Per Table Statistics");
+                writer.println("tableName,workers,transactions,errors,misses");
+                for (Map.Entry<String, Map<String, Object>> entry : perTableStatistics.entrySet()) {
+                    Map<String, Object> values = entry.getValue();
+                    writer.println(entry.getKey() + "," + values.get("workers") + "," +
+                            values.get("transactions") + "," + values.get("errors") + "," + values.get("misses"));
+                }
+                writer.println();
+            }
+
             if (!timeSeries.isEmpty()) {
                 writer.println("# Time Series Data");
-                // 헤더
                 Map<String, Object> first = timeSeries.get(0);
                 writer.println(String.join(",", first.keySet()));
 
-                // 데이터
                 for (Map<String, Object> record : timeSeries) {
                     StringBuilder sb = new StringBuilder();
                     for (Object value : record.values()) {
@@ -65,23 +66,22 @@ public class ResultExporter {
         }
     }
 
-    /**
-     * JSON 형식으로 내보내기
-     */
     public static void exportJson(String filepath, Map<String, Object> stats,
-                                   List<Map<String, Object>> timeSeries,
-                                   Map<String, Object> config,
-                                   Map<String, Double> latencyStats) {
+                                  List<Map<String, Object>> timeSeries,
+                                  Map<String, Object> config,
+                                  Map<String, Double> latencyStats,
+                                  Map<String, Map<String, Object>> perTableStatistics) {
         Map<String, Object> result = new LinkedHashMap<>();
 
         Map<String, Object> testInfo = new LinkedHashMap<>();
         testInfo.put("timestamp", Instant.now().toString());
-        testInfo.put("version", "0.2.6");
+        testInfo.put("version", "0.2.9");
         result.put("testInfo", testInfo);
 
         result.put("configuration", config);
         result.put("finalStatistics", stats);
         result.put("latencyStatistics", latencyStats);
+        result.put("perTableStatistics", perTableStatistics);
         result.put("timeSeries", timeSeries);
 
         try (PrintWriter writer = new PrintWriter(new FileWriter(filepath))) {

@@ -23,6 +23,12 @@ public class DatabaseConfig {
     private int connectionTimeoutMs = 30000;
     private int validationTimeoutMs = 5000;
     private String driverPath;
+    private int tableCount = 1;
+    private long preloadRows = 0;
+    private int updatePct = 20;
+    private String tablespace = "IOPS_DATA";
+    private boolean ioIntensive;
+    private int workUnit = 1;
 
     public DatabaseConfig() {}
 
@@ -133,6 +139,36 @@ public class DatabaseConfig {
 
         public Builder driverPath(String driverPath) {
             config.driverPath = driverPath;
+            return this;
+        }
+
+        public Builder tableCount(int tableCount) {
+            config.tableCount = tableCount;
+            return this;
+        }
+
+        public Builder preloadRows(long preloadRows) {
+            config.preloadRows = preloadRows;
+            return this;
+        }
+
+        public Builder updatePct(int updatePct) {
+            config.updatePct = updatePct;
+            return this;
+        }
+
+        public Builder tablespace(String tablespace) {
+            config.tablespace = tablespace;
+            return this;
+        }
+
+        public Builder ioIntensive(boolean ioIntensive) {
+            config.ioIntensive = ioIntensive;
+            return this;
+        }
+
+        public Builder workUnit(int workUnit) {
+            config.workUnit = workUnit;
             return this;
         }
 
@@ -292,6 +328,54 @@ public class DatabaseConfig {
 
     public void setDriverPath(String driverPath) {
         this.driverPath = driverPath;
+    }
+
+    public int getTableCount() {
+        return tableCount;
+    }
+
+    public void setTableCount(int tableCount) {
+        this.tableCount = tableCount;
+    }
+
+    public long getPreloadRows() {
+        return preloadRows;
+    }
+
+    public void setPreloadRows(long preloadRows) {
+        this.preloadRows = preloadRows;
+    }
+
+    public int getUpdatePct() {
+        return updatePct;
+    }
+
+    public void setUpdatePct(int updatePct) {
+        this.updatePct = updatePct;
+    }
+
+    public String getTablespace() {
+        return tablespace;
+    }
+
+    public void setTablespace(String tablespace) {
+        this.tablespace = tablespace;
+    }
+
+    public boolean isIoIntensive() {
+        return ioIntensive;
+    }
+
+    public void setIoIntensive(boolean ioIntensive) {
+        this.ioIntensive = ioIntensive;
+    }
+
+    public int getWorkUnit() {
+        return workUnit;
+    }
+
+    public void setWorkUnit(int workUnit) {
+        this.workUnit = workUnit;
     }
 
     public int getDefaultPort() {

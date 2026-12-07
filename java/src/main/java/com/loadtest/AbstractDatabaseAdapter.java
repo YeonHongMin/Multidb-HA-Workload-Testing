@@ -9,11 +9,10 @@ import java.io.File;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.sql.Connection;
-import java.sql.SQLException;
+import java.sql.*;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Random;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -22,10 +21,11 @@ import java.util.concurrent.TimeUnit;
 public abstract class AbstractDatabaseAdapter implements DatabaseAdapter {
     protected final Logger logger = LoggerFactory.getLogger(getClass());
     protected HikariDataSource dataSource;
-    protected final Random random = new Random();
+    private boolean ioIntensive;
 
     @Override
     public void createConnectionPool(DatabaseConfig config) {
+        this.ioIntensive = config.isIoIntensive();
         // 외부 JDBC 드라이버 로딩
         if (config.getDriverPath() != null && !config.getDriverPath().isEmpty()) {
             loadExternalDriver(config.getDriverPath());
@@ -159,15 +159,48 @@ public abstract class AbstractDatabaseAdapter implements DatabaseAdapter {
     }
 
     @Override
-    public long getRandomId(long maxId) {
-        if (maxId <= 0) return 0;
-        return random.nextLong(1, maxId + 1);
+    public long getRandomId(long minId, long maxId) {
+        if (minId <= 0 || maxId < minId) return 0;
+        return ThreadLocalRandom.current().nextLong(minId, maxId + 1);
+    }
+
+    @Override
+    public int executeSelectWorkUnit(Connection conn, String tableName, long firstId, int workUnit) throws SQLException {
+        String table = TableRegistry.validateTableName(tableName);
+        String sql = "SELECT id, thread_id, value_col FROM " + table + " WHERE id >= ? AND id < ?";
+        int rows = 0;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, firstId);
+            ps.setLong(2, firstId + workUnit);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rows++;
+                }
+            }
+        }
+        return rows;
+    }
+
+    @Override
+    public int executeUpdateWorkUnit(Connection conn, String tableName, long firstId, int workUnit) throws SQLException {
+        String table = TableRegistry.validateTableName(tableName);
+        String sql = "UPDATE " + table + " SET value_col = ?, updated_at = CURRENT_TIMESTAMP WHERE id >= ? AND id < ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, "IO_UPDATE_" + firstId);
+            ps.setLong(2, firstId);
+            ps.setLong(3, firstId + workUnit);
+            return ps.executeUpdate();
+        }
     }
 
     @Override
     public String generateRandomData(int length) {
+        if (ioIntensive && length == 500) {
+            length = 4000;
+        }
         String chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         StringBuilder sb = new StringBuilder(length);
+        ThreadLocalRandom random = ThreadLocalRandom.current();
         for (int i = 0; i < length; i++) {
             sb.append(chars.charAt(random.nextInt(chars.length())));
         }
@@ -175,11 +208,44 @@ public abstract class AbstractDatabaseAdapter implements DatabaseAdapter {
     }
 
     @Override
-    public void truncateTable(Connection conn) throws SQLException {
-        try (java.sql.Statement stmt = conn.createStatement()) {
-            stmt.execute("TRUNCATE TABLE LOAD_TEST");
+    public TableStats getTableStats(Connection conn, String tableName) throws SQLException {
+        String table = TableRegistry.validateTableName(tableName);
+        String sql = "SELECT COUNT(*), COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) FROM " + table;
+        try (Statement stmt = conn.createStatement();
+             ResultSet rs = stmt.executeQuery(sql)) {
+            if (rs.next()) {
+                return new TableStats(rs.getLong(1), rs.getLong(2), rs.getLong(3));
+            }
+        }
+        throw new SQLException("Failed to read table statistics: " + tableName);
+    }
+
+    @Override
+    public void executePreloadBatch(Connection conn, String tableName, long firstId,
+                                    int batchSize, String threadId) throws SQLException {
+        String table = TableRegistry.validateTableName(tableName);
+        String sql = "INSERT INTO " + table + " (id, thread_id, value_col, random_data, created_at) " +
+                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)";
+        String randomData = generateRandomData(500);
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < batchSize; i++) {
+                ps.setLong(1, firstId + i);
+                ps.setString(2, threadId);
+                ps.setString(3, "PRELOAD_" + threadId);
+                ps.setString(4, randomData);
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
+    }
+
+    @Override
+    public void truncateTable(Connection conn, String tableName) throws SQLException {
+        String table = TableRegistry.validateTableName(tableName);
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("TRUNCATE TABLE " + table);
             conn.commit();
-            logger.info("Table LOAD_TEST truncated successfully");
+            logger.info("Table {} truncated successfully", table);
         }
     }
 

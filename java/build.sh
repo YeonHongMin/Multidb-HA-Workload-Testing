@@ -3,8 +3,7 @@
 
 set -e
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$(dirname "$0")"
 
 echo "=========================================="
 echo "Building Multi-Database Load Tester"
@@ -85,13 +84,13 @@ echo ""
 echo "Running Maven build..."
 mvn clean package -DskipTests
 
-if [ -f "target/multi-db-load-tester-0.2.6.jar" ]; then
+if [ -f "target/multi-db-load-tester-0.2.9.jar" ]; then
     echo ""
     echo "=========================================="
     echo "Build successful!"
     echo "=========================================="
-    echo "JAR file: target/multi-db-load-tester-0.2.6.jar"
-    echo "Size: $(ls -lh target/multi-db-load-tester-0.2.6.jar | awk '{print $5}')"
+    echo "JAR file: target/multi-db-load-tester-0.2.9.jar"
+    echo "Size: $(ls -lh target/multi-db-load-tester-0.2.9.jar | awk '{print $5}')"
     echo ""
     echo "Included JDBC drivers:"
     echo "  - Oracle (ojdbc10)"
@@ -103,7 +102,7 @@ if [ -f "target/multi-db-load-tester-0.2.6.jar" ]; then
     echo "  - SingleStore (singlestore-jdbc-1.2.1)"
     echo ""
     echo "Usage example:"
-    echo "  java -jar target/multi-db-load-tester-0.2.6.jar --help"
+    echo "  java -jar target/multi-db-load-tester-0.2.9.jar --help"
     echo ""
 else
     echo "Build failed!"

@@ -6,8 +6,8 @@
 #     -DgroupId=com.tmax.tibero -DartifactId=tibero-jdbc \
 #     -Dversion=7.0 -Dpackaging=jar
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-JAR_FILE="$SCRIPT_DIR/target/multi-db-load-tester-0.2.6.jar"
+SCRIPT_DIR="$(dirname "$0")"
+JAR_FILE="$SCRIPT_DIR/target/multi-db-load-tester-0.2.9.jar"
 
 # Default values - modify as needed
 TIBERO_HOST="${TIBERO_HOST:-localhost}"
@@ -17,8 +17,14 @@ TIBERO_USER="${TIBERO_USER:-test_user}"
 TIBERO_PASSWORD="${TIBERO_PASSWORD:-test_pass}"
 
 THREAD_COUNT="${THREAD_COUNT:-100}"
+TABLE_COUNT="${TABLE_COUNT:-1}"
 TEST_DURATION="${TEST_DURATION:-300}"
 MODE="${MODE:-full}"
+PRELOAD_ROWS="${PRELOAD_ROWS:-0}"
+UPDATE_PCT="${UPDATE_PCT:-20}"
+PREPARE_ONLY="${PREPARE_ONLY:-false}"
+PREPARE_ONLY_ARGS=()
+if [ "$PREPARE_ONLY" = "true" ]; then PREPARE_ONLY_ARGS=(--prepare-only); fi
 MIN_POOL_SIZE="${MIN_POOL_SIZE:-100}"
 MAX_POOL_SIZE="${MAX_POOL_SIZE:-200}"
 
@@ -51,6 +57,10 @@ java -Xms512m -Xmx2g \
     --thread-count "$THREAD_COUNT" \
     --test-duration "$TEST_DURATION" \
     --mode "$MODE" \
+    --table-count "$TABLE_COUNT" \
+    --preload-rows "$PRELOAD_ROWS" \
+    --update-pct "$UPDATE_PCT" \
+    "${PREPARE_ONLY_ARGS[@]}" \
     --min-pool-size "$MIN_POOL_SIZE" \
     --max-pool-size "$MAX_POOL_SIZE" \
     "$@"

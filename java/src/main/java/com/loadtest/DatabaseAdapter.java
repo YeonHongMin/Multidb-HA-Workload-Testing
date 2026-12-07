@@ -2,122 +2,67 @@ package com.loadtest;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.util.Map;
 
-/**
- * 데이터베이스 공통 인터페이스
- */
 public interface DatabaseAdapter {
 
-    /**
-     * HikariCP 커넥션 풀 생성
-     */
     void createConnectionPool(DatabaseConfig config);
 
-    /**
-     * 커넥션 획득
-     */
     Connection getConnection() throws SQLException;
 
-    /**
-     * 커넥션 반환 (close)
-     */
     void releaseConnection(Connection connection, boolean isError);
 
-    /**
-     * 풀 종료
-     */
     void closePool();
 
-    /**
-     * 풀 상태 조회
-     */
     Map<String, Object> getPoolStats();
 
-    /**
-     * INSERT 실행
-     * @return 생성된 레코드 ID
-     */
-    long executeInsert(Connection conn, String threadId, String randomData) throws SQLException;
+    long executeInsert(Connection conn, String tableName, String threadId, String randomData) throws SQLException;
 
-    /**
-     * 배치 INSERT 실행
-     * @return 삽입된 레코드 수
-     */
-    int executeBatchInsert(Connection conn, String threadId, int batchSize) throws SQLException;
+    int executeBatchInsert(Connection conn, String tableName, String threadId, int batchSize) throws SQLException;
 
-    /**
-     * SELECT 실행
-     */
-    Object[] executeSelect(Connection conn, long recordId) throws SQLException;
+    void executePreloadBatch(Connection conn, String tableName, long firstId, int batchSize, String threadId) throws SQLException;
 
-    /**
-     * 랜덤 SELECT 실행
-     */
-    Object[] executeRandomSelect(Connection conn, long maxId) throws SQLException;
+    void setNextId(Connection conn, String tableName, long nextId) throws SQLException;
 
-    /**
-     * UPDATE 실행
-     */
-    boolean executeUpdate(Connection conn, long recordId) throws SQLException;
+    Object[] executeSelect(Connection conn, String tableName, long recordId) throws SQLException;
 
-    /**
-     * DELETE 실행
-     */
-    boolean executeDelete(Connection conn, long recordId) throws SQLException;
+    Object[] executeRandomSelect(Connection conn, String tableName, long minId, long maxId) throws SQLException;
 
-    /**
-     * 최대 ID 조회
-     */
-    long getMaxId(Connection conn) throws SQLException;
+    boolean executeUpdate(Connection conn, String tableName, long recordId) throws SQLException;
 
-    /**
-     * 랜덤 ID 생성
-     */
-    long getRandomId(long maxId);
+    default int executeSelectWorkUnit(Connection conn, String tableName, long firstId, int workUnit) throws SQLException {
+        throw new SQLFeatureNotSupportedException("Range work units are not supported by " + getClass().getSimpleName());
+    }
 
-    /**
-     * 커밋
-     */
+    default int executeUpdateWorkUnit(Connection conn, String tableName, long firstId, int workUnit) throws SQLException {
+        throw new SQLFeatureNotSupportedException("Range work units are not supported by " + getClass().getSimpleName());
+    }
+
+    boolean executeDelete(Connection conn, String tableName, long recordId) throws SQLException;
+
+    TableStats getTableStats(Connection conn, String tableName) throws SQLException;
+
+    long getRandomId(long minId, long maxId);
+
     void commit(Connection conn) throws SQLException;
 
-    /**
-     * 롤백
-     */
     void rollback(Connection conn);
 
-    /**
-     * DDL 스크립트 반환
-     */
-    String getDDL();
+    String getDDL(String tableName, DatabaseConfig config);
 
-    /**
-     * 스키마 설정
-     */
-    void setupSchema(Connection conn) throws SQLException;
+    void setupSchema(Connection conn, String tableName, DatabaseConfig config) throws SQLException;
 
-    /**
-     * 테이블 TRUNCATE (데이터 삭제, 스키마 유지)
-     */
-    void truncateTable(Connection conn) throws SQLException;
+    void truncateTable(Connection conn, String tableName) throws SQLException;
 
-    /**
-     * JDBC URL 생성
-     */
     String buildJdbcUrl(DatabaseConfig config);
 
-    /**
-     * 드라이버 클래스명
-     */
     String getDriverClassName();
 
-    /**
-     * 랜덤 데이터 생성
-     */
     default String generateRandomData(int length) {
         String chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
         StringBuilder sb = new StringBuilder(length);
-        java.util.Random random = new java.util.Random();
+        java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
         for (int i = 0; i < length; i++) {
             sb.append(chars.charAt(random.nextInt(chars.length())));
         }

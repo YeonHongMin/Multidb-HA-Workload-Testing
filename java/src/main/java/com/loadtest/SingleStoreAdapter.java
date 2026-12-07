@@ -3,6 +3,7 @@ package com.loadtest;
 import com.zaxxer.hikari.HikariConfig;
 
 import java.sql.*;
+import java.util.Locale;
 
 /**
  * SingleStore JDBC 어댑터 (HikariCP 기반)
@@ -29,8 +30,12 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
                 .host(config.getHost())
                 .port(config.getPort())
                 .database(config.getDatabase())
+                .sid(config.getSid())
+                .serviceName(config.getServiceName())
+                .jdbcUrl(config.getJdbcUrl())
                 .user(config.getUser())
                 .password(config.getPassword())
+                .driverPath(config.getDriverPath())
                 .minPoolSize(effectiveMin)
                 .maxPoolSize(effectiveMax)
                 .maxLifetimeSeconds(config.getMaxLifetimeSeconds())
@@ -40,6 +45,12 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
                 .keepaliveTimeSeconds(config.getKeepaliveTimeSeconds())
                 .connectionTimeoutMs(config.getConnectionTimeoutMs())
                 .validationTimeoutMs(config.getValidationTimeoutMs())
+                .tableCount(config.getTableCount())
+                .preloadRows(config.getPreloadRows())
+                .updatePct(config.getUpdatePct())
+                .tablespace(config.getTablespace())
+                .ioIntensive(config.isIoIntensive())
+                .workUnit(config.getWorkUnit())
                 .build();
 
         super.createConnectionPool(adjustedConfig);
@@ -69,11 +80,10 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
     }
 
     @Override
-    public long executeInsert(Connection conn, String threadId, String randomData) throws SQLException {
-        String sql = """
-            INSERT INTO load_test (thread_id, value_col, random_data, created_at)
-            VALUES (?, ?, ?, NOW())
-            """;
+    public long executeInsert(Connection conn, String tableName, String threadId, String randomData) throws SQLException {
+        String table = table(tableName);
+        String sql = "INSERT INTO " + table + " (thread_id, value_col, random_data, created_at) "
+                + "VALUES (?, ?, ?, NOW())";
 
         try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
             ps.setString(1, threadId);
@@ -91,11 +101,10 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
     }
 
     @Override
-    public int executeBatchInsert(Connection conn, String threadId, int batchSize) throws SQLException {
-        String sql = """
-            INSERT INTO load_test (thread_id, value_col, random_data, created_at)
-            VALUES (?, ?, ?, NOW())
-            """;
+    public int executeBatchInsert(Connection conn, String tableName, String threadId, int batchSize) throws SQLException {
+        String table = table(tableName);
+        String sql = "INSERT INTO " + table + " (thread_id, value_col, random_data, created_at) "
+                + "VALUES (?, ?, ?, NOW())";
         String randomData = generateRandomData(500);
 
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -111,8 +120,9 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
     }
 
     @Override
-    public Object[] executeSelect(Connection conn, long recordId) throws SQLException {
-        String sql = "SELECT id, thread_id, value_col FROM load_test WHERE id = ?";
+    public Object[] executeSelect(Connection conn, String tableName, long recordId) throws SQLException {
+        String table = table(tableName);
+        String sql = "SELECT id, thread_id, value_col FROM " + table + " WHERE id = ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, recordId);
             try (ResultSet rs = ps.executeQuery()) {
@@ -125,14 +135,18 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
     }
 
     @Override
-    public Object[] executeRandomSelect(Connection conn, long maxId) throws SQLException {
-        if (maxId <= 0) return null;
-        return executeSelect(conn, getRandomId(maxId));
+    public Object[] executeRandomSelect(Connection conn, String tableName, long minId, long maxId) throws SQLException {
+        long recordId = getRandomId(minId, maxId);
+        if (recordId <= 0) {
+            return null;
+        }
+        return executeSelect(conn, tableName, recordId);
     }
 
     @Override
-    public boolean executeUpdate(Connection conn, long recordId) throws SQLException {
-        String sql = "UPDATE load_test SET value_col = ?, updated_at = NOW() WHERE id = ?";
+    public boolean executeUpdate(Connection conn, String tableName, long recordId) throws SQLException {
+        String table = table(tableName);
+        String sql = "UPDATE " + table + " SET value_col = ?, updated_at = NOW() WHERE id = ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, "UPDATED_" + recordId);
             ps.setLong(2, recordId);
@@ -141,8 +155,9 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
     }
 
     @Override
-    public boolean executeDelete(Connection conn, long recordId) throws SQLException {
-        String sql = "DELETE FROM load_test WHERE id = ?";
+    public boolean executeDelete(Connection conn, String tableName, long recordId) throws SQLException {
+        String table = table(tableName);
+        String sql = "DELETE FROM " + table + " WHERE id = ?";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setLong(1, recordId);
             return ps.executeUpdate() > 0;
@@ -150,78 +165,77 @@ public class SingleStoreAdapter extends AbstractDatabaseAdapter {
     }
 
     @Override
-    public long getMaxId(Connection conn) throws SQLException {
-        String sql = "SELECT COALESCE(MAX(id), 0) FROM load_test";
-        try (Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(sql)) {
-            if (rs.next()) {
-                return rs.getLong(1);
-            }
-        }
-        return 0;
-    }
-
-    @Override
-    public String getDDL() {
-        return """
-            -- SingleStore DDL
-            CREATE TABLE load_test (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                thread_id VARCHAR(50) NOT NULL,
-                value_col VARCHAR(200),
-                random_data VARCHAR(1000),
-                status VARCHAR(20) DEFAULT 'ACTIVE',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                KEY idx_load_test_thread (thread_id, created_at)
-            );
-            """;
-    }
-
-    @Override
-    public void setupSchema(Connection conn) throws SQLException {
+    public void setNextId(Connection conn, String tableName, long nextId) throws SQLException {
+        requireNextId(nextId);
+        String table = table(tableName);
         try (Statement stmt = conn.createStatement()) {
-            // 테이블 존재 여부 확인
-            boolean tableExists = false;
-            try (ResultSet rs = stmt.executeQuery(
-                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'load_test'")) {
-                if (rs.next() && rs.getInt(1) > 0) {
-                    tableExists = true;
-                }
-            }
-
-            if (tableExists) {
-                logger.info("SingleStore schema already exists - reusing existing schema");
-                logger.info("  (DROP TABLE load_test to recreate, or use --truncate to clear data only)");
-                return;
-            }
-
-            // 테이블 생성
-            stmt.execute("""
-                CREATE TABLE load_test (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    thread_id VARCHAR(50) NOT NULL,
-                    value_col VARCHAR(200),
-                    random_data VARCHAR(1000),
-                    status VARCHAR(20) DEFAULT 'ACTIVE',
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                    KEY idx_load_test_thread (thread_id, created_at)
-                )
-                """);
-
+            stmt.execute("ALTER TABLE " + table + " AUTO_INCREMENT = " + nextId);
             conn.commit();
-            logger.info("SingleStore schema created successfully");
+        }
+        logger.info("SingleStore table {} AUTO_INCREMENT set to {}", table, nextId);
+    }
+
+    @Override
+    public String getDDL(String tableName, DatabaseConfig config) {
+        String table = table(tableName);
+        return "-- SingleStore DDL\n" + tableSql(table, config.isIoIntensive()) + ";\n";
+    }
+
+    @Override
+    public void setupSchema(Connection conn, String tableName, DatabaseConfig config) throws SQLException {
+        String table = table(tableName);
+        try (Statement stmt = conn.createStatement()) {
+            if (tableExists(conn, table)) {
+                logger.info("SingleStore table {} already exists - reusing", table);
+            } else {
+                stmt.execute(tableSql(table, config.isIoIntensive()));
+                logger.info("SingleStore table {} created", table);
+            }
+            conn.commit();
         }
     }
 
     @Override
-    public void truncateTable(Connection conn) throws SQLException {
+    public void truncateTable(Connection conn, String tableName) throws SQLException {
+        String table = table(tableName);
         try (Statement stmt = conn.createStatement()) {
-            // TRUNCATE TABLE automatically resets AUTO_INCREMENT in SingleStore
-            stmt.execute("TRUNCATE TABLE load_test");
+            stmt.execute("TRUNCATE TABLE " + table);
             conn.commit();
-            logger.info("Table load_test truncated and AUTO_INCREMENT reset to 1");
+            logger.info("SingleStore table {} truncated and AUTO_INCREMENT reset to 1", table);
+        }
+    }
+
+    private static String tableSql(String table, boolean ioIntensive) {
+        return "CREATE TABLE " + table + " ("
+                + "id BIGINT AUTO_INCREMENT PRIMARY KEY, "
+                + "thread_id VARCHAR(50) NOT NULL, "
+                + "value_col VARCHAR(200), "
+                + "random_data VARCHAR(" + (ioIntensive ? "4000" : "1000") + "), "
+                + "status VARCHAR(20) DEFAULT 'ACTIVE', "
+                + "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+                + "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, "
+                + "KEY " + TableRegistry.threadIndexName(table) + " (thread_id, created_at)"
+                + ")";
+    }
+
+    private static boolean tableExists(Connection conn, String table) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM information_schema.tables "
+                + "WHERE table_schema = DATABASE() AND table_name = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, table);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) > 0;
+            }
+        }
+    }
+
+    private static String table(String tableName) {
+        return TableRegistry.validateTableName(tableName).toLowerCase(Locale.ROOT);
+    }
+
+    private static void requireNextId(long nextId) throws SQLException {
+        if (nextId < 1) {
+            throw new SQLException("nextId must be positive: " + nextId);
         }
     }
 }

@@ -14,13 +14,13 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Multi-Database Load Tester v0.2.6 (HikariCP Version)
+ * Multi-Database Load Tester v0.2.9 (HikariCP Version)
  *
  * 지원 데이터베이스: Oracle, PostgreSQL, MySQL, SQL Server, Tibero, IBM DB2, SingleStore
  */
 public class MultiDBLoadTester {
     private static final Logger logger = LoggerFactory.getLogger(MultiDBLoadTester.class);
-    private static final String VERSION = "0.2.6";
+    private static final String VERSION = "0.2.9";
 
     private final DatabaseConfig config;
     private DatabaseAdapter dbAdapter;
@@ -46,23 +46,27 @@ public class MultiDBLoadTester {
     }
 
     public void printDDL() {
-        System.out.println("\n" + "=".repeat(80));
-        System.out.println("DDL for " + config.getDbType().toUpperCase() + " (HikariCP)");
-        System.out.println("=".repeat(80));
-        System.out.println(dbAdapter.getDDL());
+        for (String tableName : TableRegistry.tableNames(config.getTableCount(), config.isIoIntensive())) {
+            System.out.println("\n" + "=".repeat(80));
+            System.out.println("DDL for " + config.getDbType().toUpperCase() + " - " + tableName);
+            System.out.println("=".repeat(80));
+            System.out.println(dbAdapter.getDDL(tableName, config));
+        }
         System.out.println("=".repeat(80) + "\n");
     }
 
     public void runLoadTest(int threadCount, int durationSeconds, WorkMode mode,
-                            boolean truncateTable, double monitorInterval,
+                            boolean truncateTable, boolean prepareOnly, double monitorInterval,
                             int subSecondIntervalMs, int warmupSeconds, int rampUpSeconds,
                             int targetTps, int batchSize,
                             String outputFormat, String outputFile) {
 
-        logger.info("Starting load test: {} threads for {}s (mode: {})",
-                threadCount, durationSeconds, mode.getValue());
+        logger.info("Starting load test: {} threads, {} tables, {}s (mode: {})",
+                threadCount, config.getTableCount(), durationSeconds, mode.getValue());
+        if (config.isIoIntensive()) {
+            logger.info("I/O-intensive profile: workUnit={}, tablePrefix=io_test", config.getWorkUnit());
+        }
 
-        // Graceful shutdown handler
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             if (!shutdownRequested.get()) {
                 shutdownRequested.set(true);
@@ -70,143 +74,171 @@ public class MultiDBLoadTester {
             }
         }));
 
-        // Performance counter 초기화
-        perfCounter = new PerformanceCounter(subSecondIntervalMs);
-
-        // 커넥션 풀 생성
         dbAdapter.createConnectionPool(config);
-
-        // 스키마 설정 (기존 스키마가 있으면 재사용)
-        logger.info("Setting up database schema...");
-        try (Connection conn = dbAdapter.getConnection()) {
-            dbAdapter.setupSchema(conn);
-        } catch (SQLException e) {
-            logger.error("Schema setup failed: {}", e.getMessage());
-            System.exit(1);
-        }
-
-        // 테이블 TRUNCATE (--truncate 옵션)
-        if (truncateTable) {
-            logger.info("Truncating table...");
-            try (Connection conn = dbAdapter.getConnection()) {
-                dbAdapter.truncateTable(conn);
-            } catch (SQLException e) {
-                logger.error("Table truncate failed: {}", e.getMessage());
-                System.exit(1);
-            }
-        }
-
-        // 기존 데이터 확인
-        long maxIdCache = 0;
-        if (mode == WorkMode.SELECT_ONLY || mode == WorkMode.UPDATE_ONLY ||
-            mode == WorkMode.DELETE_ONLY || mode == WorkMode.MIXED) {
-            try (Connection conn = dbAdapter.getConnection()) {
-                maxIdCache = dbAdapter.getMaxId(conn);
-                logger.info("Found {} existing records", maxIdCache);
-            } catch (SQLException e) {
-                logger.error("Failed to get max ID: {}", e.getMessage());
-            }
-        }
-
-        // 시간 설정
-        Instant now = Instant.now();
-        Instant warmupEndTime = warmupSeconds > 0 ? now.plus(warmupSeconds, ChronoUnit.SECONDS) : null;
-        Instant endTime = now.plus(durationSeconds + warmupSeconds, ChronoUnit.SECONDS);
-
-        // 워밍업 설정 (warmup > 0일 때만 설정)
-        if (warmupSeconds > 0) {
-            perfCounter.setWarmupEndTime(warmupEndTime.toEpochMilli());
-            logger.info("================================================================================");
-            logger.info("Warmup period: {} seconds (Avg TPS will be calculated after warmup)", warmupSeconds);
-            logger.info("Total test duration: {} seconds (warmup) + {} seconds (measurement) = {} seconds",
-                    warmupSeconds, durationSeconds, warmupSeconds + durationSeconds);
-            logger.info("================================================================================");
-        } else {
-            logger.info("================================================================================");
-            logger.info("No warmup period. Test duration: {} seconds", durationSeconds);
-            logger.info("================================================================================");
-        }
-
-        // Rate limiter
-        RateLimiter rateLimiter = targetTps > 0 ? new RateLimiter(targetTps) : null;
-        if (targetTps > 0) {
-            logger.info("Target TPS: {}", targetTps);
-        }
-
-        // 모니터링 스레드
-        MonitorThread monitor = new MonitorThread(
-                monitorInterval, endTime, dbAdapter, perfCounter, shutdownRequested);
-        monitor.start();
-
-        // Ramp-up 지원 워커 실행
-        int totalTransactions = 0;
-        long rampUpDelayMs = rampUpSeconds > 0 ? (rampUpSeconds * 1000L) / threadCount : 0;
-
-        ExecutorService executor = Executors.newFixedThreadPool(threadCount,
-                r -> new Thread(r, "Worker"));
-        List<Future<Integer>> futures = new ArrayList<>();
-
         try {
-            for (int i = 0; i < threadCount; i++) {
-                // Ramp-up 딜레이
-                if (rampUpDelayMs > 0 && i > 0) {
-                    Thread.sleep(rampUpDelayMs);
-                    if (shutdownRequested.get()) {
-                        break;
+            List<String> tableNames = TableRegistry.tableNames(config.getTableCount(), config.isIoIntensive());
+            prepareSchema(tableNames, truncateTable);
+            List<WorkloadTable> tables;
+            try {
+                tables = new WorkloadPreloader(dbAdapter, config).prepare(tableNames, batchSize);
+            } catch (SQLException e) {
+                throw new IllegalStateException("Data preparation failed: " + e.getMessage(), e);
+            }
+
+            if (prepareOnly) {
+                logger.info("Preparation completed for {} tables", tables.size());
+                return;
+            }
+
+            validateTables(mode, tables);
+            perfCounter = new PerformanceCounter(subSecondIntervalMs);
+
+            Instant now = Instant.now();
+            Instant warmupEndTime = warmupSeconds > 0 ? now.plus(warmupSeconds, ChronoUnit.SECONDS) : null;
+            Instant endTime = now.plus(durationSeconds + warmupSeconds, ChronoUnit.SECONDS);
+
+            if (warmupSeconds > 0) {
+                perfCounter.setWarmupEndTime(warmupEndTime.toEpochMilli());
+                logger.info("================================================================================");
+                logger.info("Warmup period: {} seconds (Avg TPS will be calculated after warmup)", warmupSeconds);
+                logger.info("Total test duration: {} seconds (warmup) + {} seconds (measurement) = {} seconds",
+                        warmupSeconds, durationSeconds, warmupSeconds + durationSeconds);
+                logger.info("================================================================================");
+            } else {
+                logger.info("================================================================================");
+                logger.info("No warmup period. Test duration: {} seconds", durationSeconds);
+                logger.info("================================================================================");
+            }
+
+            RateLimiter rateLimiter = targetTps > 0 ? new RateLimiter(targetTps) : null;
+            if (targetTps > 0) {
+                logger.info("Target TPS: {}", targetTps);
+            }
+
+            MonitorThread monitor = new MonitorThread(
+                    monitorInterval, endTime, dbAdapter, perfCounter, shutdownRequested);
+            monitor.start();
+
+            int totalTransactions = 0;
+            long rampUpDelayMs = rampUpSeconds > 0 ? (rampUpSeconds * 1000L) / threadCount : 0;
+            Map<String, Integer> tableWorkerCounts = getTableWorkerCounts(threadCount, tables);
+
+            ExecutorService executor = Executors.newFixedThreadPool(threadCount,
+                    r -> new Thread(r, "Worker"));
+            List<Future<Integer>> futures = new ArrayList<>();
+
+            try {
+                for (int i = 0; i < threadCount; i++) {
+                    if (rampUpDelayMs > 0 && i > 0) {
+                        Thread.sleep(rampUpDelayMs);
+                        if (shutdownRequested.get()) {
+                            break;
+                        }
+                    }
+
+                    WorkloadTable table = tables.get(i % tables.size());
+                    LoadTestWorker worker = new LoadTestWorker(
+                            i + 1, dbAdapter, endTime, mode, table, batchSize, config.getUpdatePct(),
+                            config.isIoIntensive(), config.getWorkUnit(), rateLimiter, perfCounter, shutdownRequested);
+
+                    futures.add(executor.submit(worker));
+                }
+
+                for (Future<Integer> future : futures) {
+                    try {
+                        totalTransactions += future.get();
+                    } catch (Exception e) {
+                        logger.error("Worker failed: {}", e.getMessage());
                     }
                 }
 
-                LoadTestWorker worker = new LoadTestWorker(
-                        i + 1, dbAdapter, endTime, mode, maxIdCache, batchSize,
-                        rateLimiter, perfCounter, shutdownRequested);
-
-                futures.add(executor.submit(worker));
-            }
-
-            // 결과 수집
-            for (Future<Integer> future : futures) {
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                executor.shutdown();
                 try {
-                    totalTransactions += future.get();
-                } catch (Exception e) {
-                    logger.error("Worker failed: {}", e.getMessage());
+                    executor.awaitTermination(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    executor.shutdownNow();
+                    Thread.currentThread().interrupt();
                 }
             }
 
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } finally {
-            executor.shutdown();
+            monitor.stopMonitor();
             try {
-                executor.awaitTermination(30, TimeUnit.SECONDS);
+                monitor.join(5000);
             } catch (InterruptedException e) {
-                executor.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+            monitor.logFinalSnapshot();
+
+            printFinalStats(threadCount, durationSeconds, totalTransactions, mode,
+                    warmupSeconds, targetTps, batchSize, tables, tableWorkerCounts);
+
+            if (outputFormat != null && outputFile != null) {
+                exportResults(outputFormat, outputFile, threadCount, durationSeconds, mode,
+                        tables, tableWorkerCounts);
+            }
+        } finally {
+            dbAdapter.closePool();
+        }
+    }
+
+    private void prepareSchema(List<String> tableNames, boolean truncateTable) {
+        logger.info("Setting up {} database tables...", tableNames.size());
+        try (Connection conn = dbAdapter.getConnection()) {
+            for (String tableName : tableNames) {
+                dbAdapter.setupSchema(conn, tableName, config);
+            }
+            if (truncateTable) {
+                for (String tableName : tableNames) {
+                    logger.info("Truncating {}", tableName);
+                    dbAdapter.truncateTable(conn, tableName);
+                }
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Schema preparation failed: " + e.getMessage(), e);
+        }
+    }
+
+    private void validateTables(WorkMode mode, List<WorkloadTable> tables) {
+        boolean needsData = mode == WorkMode.SELECT_ONLY || mode == WorkMode.UPDATE_ONLY ||
+                mode == WorkMode.DELETE_ONLY || mode == WorkMode.MIXED || mode == WorkMode.READ_WRITE;
+        if (!needsData) {
+            return;
+        }
+        for (WorkloadTable table : tables) {
+            TableStats stats = table.getStats();
+            if (stats.isEmpty()) {
+                throw new IllegalStateException("Mode " + mode.getValue() + " requires existing rows in every table; " +
+                        table.getTableName() + " is empty. Use --preload-rows or --prepare-only first.");
+            }
+            if (mode == WorkMode.READ_WRITE && !stats.isDenseFromOne()) {
+                throw new IllegalStateException("Mode read-write requires dense IDs starting at 1 in " +
+                        table.getTableName() + "; use --truncate --preload-rows <N>");
+            }
+            if (config.isIoIntensive() && stats.getRowCount() < config.getWorkUnit()) {
+                throw new IllegalStateException("Table " + table.getTableName() +
+                        " has fewer rows than work-unit=" + config.getWorkUnit());
             }
         }
+    }
 
-        monitor.stopMonitor();
-        try {
-            monitor.join(5000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    private Map<String, Integer> getTableWorkerCounts(int threadCount, List<WorkloadTable> tables) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (int i = 0; i < threadCount; i++) {
+            String tableName = tables.get(i % tables.size()).getTableName();
+            counts.merge(tableName, 1, Integer::sum);
         }
-        monitor.logFinalSnapshot();
-
-        // 최종 통계 출력
-        printFinalStats(threadCount, durationSeconds, totalTransactions, mode,
-                warmupSeconds, targetTps, batchSize);
-
-        // 결과 내보내기
-        if (outputFormat != null && outputFile != null) {
-            exportResults(outputFormat, outputFile, threadCount, durationSeconds, mode);
-        }
-
-        dbAdapter.closePool();
+        return counts;
     }
 
     private void printFinalStats(int threadCount, int durationSeconds, int totalTransactions,
-                                  WorkMode mode, int warmupSeconds, int targetTps, int batchSize) {
+                                 WorkMode mode, int warmupSeconds, int targetTps, int batchSize,
+                                 List<WorkloadTable> tables, Map<String, Integer> tableWorkerCounts) {
         Map<String, Object> stats = perfCounter.getStats();
         Map<String, Double> latencyStats = perfCounter.getLatencyStats();
+        long totalRows = tables.stream().mapToLong(table -> table.getStats().getRowCount()).sum();
 
         System.out.println("\n" + "=".repeat(80));
         System.out.println("LOAD TEST COMPLETED (HikariCP)");
@@ -215,7 +247,13 @@ public class MultiDBLoadTester {
         System.out.printf("  - Database: %s%n", config.getDbType().toUpperCase());
         System.out.printf("  - Host: %s%n", config.getHost());
         System.out.printf("  - Mode: %s%n", mode.getValue());
+        System.out.printf("  - Tables: %d (initial rows: %,d)%n", tables.size(), totalRows);
+        if ("oracle".equalsIgnoreCase(config.getDbType())) {
+            System.out.printf("  - Tablespace: %s%n", config.getTablespace());
+        }
         System.out.printf("  - Threads: %d%n", threadCount);
+        if (mode == WorkMode.READ_WRITE) System.out.printf("  - Update Pct: %d%%%n", config.getUpdatePct());
+        if (config.isIoIntensive()) System.out.printf("  - I/O Intensive Work Unit: %d rows%n", config.getWorkUnit());
         System.out.printf("  - Duration: %ds%n", durationSeconds);
         if (warmupSeconds > 0) System.out.printf("  - Warmup: %ds%n", warmupSeconds);
         if (targetTps > 0) System.out.printf("  - Target TPS: %d%n", targetTps);
@@ -228,6 +266,8 @@ public class MultiDBLoadTester {
         System.out.printf("  - Total Updates: %,d%n", stats.get("totalUpdates"));
         System.out.printf("  - Total Deletes: %,d%n", stats.get("totalDeletes"));
         System.out.printf("  - Total Errors: %,d%n", stats.get("totalErrors"));
+        System.out.printf("  - Total Misses: %,d%n", stats.get("totalMisses"));
+        System.out.printf("  - Active Tables: %d/%d%n", stats.get("activeTables"), tables.size());
         System.out.printf("  - Elapsed Time: %.2fs%n", stats.get("elapsedSeconds"));
         if (warmupSeconds > 0) {
             System.out.printf("  - Average TPS: %.2f%n", stats.get("postWarmupTps"));
@@ -242,33 +282,54 @@ public class MultiDBLoadTester {
         System.out.printf("  - P99: %.2fms%n", latencyStats.get("p99"));
         System.out.printf("  - Min: %.2fms%n", latencyStats.get("min"));
         System.out.printf("  - Max: %.2fms%n", latencyStats.get("max"));
+        System.out.println("-".repeat(80));
+        System.out.println("Per-table statistics:");
+        for (Map.Entry<String, Map<String, Object>> entry
+                : perfCounter.getPerTableStatistics(tableWorkerCounts).entrySet()) {
+            Map<String, Object> tableStats = entry.getValue();
+            System.out.printf("  - %s: workers=%d, tx=%,d, errors=%,d, misses=%,d%n",
+                    entry.getKey(), tableStats.get("workers"), tableStats.get("transactions"),
+                    tableStats.get("errors"), tableStats.get("misses"));
+        }
         System.out.println("=".repeat(80));
     }
 
     private void exportResults(String format, String filepath, int threadCount,
-                                int durationSeconds, WorkMode mode) {
+                               int durationSeconds, WorkMode mode, List<WorkloadTable> tables,
+                               Map<String, Integer> tableWorkerCounts) {
         Map<String, Object> stats = perfCounter.getStats();
         Map<String, Double> latencyStats = perfCounter.getLatencyStats();
         List<Map<String, Object>> timeSeries = perfCounter.getTimeSeries();
+        Map<String, Map<String, Object>> perTableStatistics = perfCounter.getPerTableStatistics(tableWorkerCounts);
 
         Map<String, Object> configMap = new LinkedHashMap<>();
         configMap.put("dbType", config.getDbType());
         configMap.put("host", config.getHost());
         configMap.put("mode", mode.getValue());
         configMap.put("threadCount", threadCount);
+        configMap.put("tableCount", tables.size());
+        configMap.put("initialTotalRows", tables.stream().mapToLong(table -> table.getStats().getRowCount()).sum());
+        configMap.put("preloadRowsPerTable", config.getPreloadRows());
+        configMap.put("updatePct", config.getUpdatePct());
+        configMap.put("ioIntensive", config.isIoIntensive());
+        if (config.isIoIntensive()) {
+            configMap.put("workUnit", config.getWorkUnit());
+        }
+        if ("oracle".equalsIgnoreCase(config.getDbType())) {
+            configMap.put("tablespace", config.getTablespace());
+        }
         configMap.put("durationSeconds", durationSeconds);
         configMap.put("minPoolSize", config.getMinPoolSize());
         configMap.put("maxPoolSize", config.getMaxPoolSize());
 
         if ("csv".equalsIgnoreCase(format)) {
-            ResultExporter.exportCsv(filepath, stats, timeSeries, configMap);
+            ResultExporter.exportCsv(filepath, stats, timeSeries, configMap, perTableStatistics);
         } else if ("json".equalsIgnoreCase(format)) {
-            ResultExporter.exportJson(filepath, stats, timeSeries, configMap, latencyStats);
+            ResultExporter.exportJson(filepath, stats, timeSeries, configMap, latencyStats, perTableStatistics);
         }
     }
 
     public static void main(String[] args) {
-        // logs 디렉토리 생성
         File logsDir = new File("logs");
         if (!logsDir.exists()) {
             logsDir.mkdirs();
@@ -290,8 +351,6 @@ public class MultiDBLoadTester {
                 return;
             }
 
-            // 필수 옵션 확인
-            // --jdbc-url이 있으면 --host는 필수가 아님
             boolean hasJdbcUrl = cmd.hasOption("jdbc-url");
             if (!cmd.hasOption("db-type") || !cmd.hasOption("user") || !cmd.hasOption("password")) {
                 System.err.println("Error: Required options missing: --db-type, --user, --password");
@@ -304,7 +363,21 @@ public class MultiDBLoadTester {
                 System.exit(1);
             }
 
-            // 설정 빌드
+            boolean mysqlPoolDefaults = "mysql".equalsIgnoreCase(cmd.getOptionValue("db-type"));
+            int minPoolSize = Integer.parseInt(cmd.getOptionValue("min-pool-size", mysqlPoolDefaults ? "32" : "100"));
+            int maxPoolSize = Integer.parseInt(cmd.getOptionValue("max-pool-size", mysqlPoolDefaults ? "32" : "200"));
+            if (mysqlPoolDefaults && !cmd.hasOption("min-pool-size") && cmd.hasOption("max-pool-size")) {
+                minPoolSize = Math.min(minPoolSize, maxPoolSize);
+            }
+            if (mysqlPoolDefaults && !cmd.hasOption("max-pool-size") && cmd.hasOption("min-pool-size")) {
+                maxPoolSize = Math.max(maxPoolSize, minPoolSize);
+            }
+            if (minPoolSize < 1 || maxPoolSize < 1 || minPoolSize > maxPoolSize) {
+                throw new IllegalArgumentException("min-pool-size must be between 1 and max-pool-size");
+            }
+            boolean ioIntensive = cmd.hasOption("io-intensive");
+            int workUnit = Integer.parseInt(cmd.getOptionValue("work-unit", ioIntensive ? "64" : "1"));
+
             DatabaseConfig config = DatabaseConfig.builder()
                     .dbType(cmd.getOptionValue("db-type"))
                     .host(cmd.getOptionValue("host"))
@@ -315,34 +388,46 @@ public class MultiDBLoadTester {
                     .jdbcUrl(cmd.getOptionValue("jdbc-url"))
                     .user(cmd.getOptionValue("user"))
                     .password(cmd.getOptionValue("password"))
-                    .minPoolSize(Integer.parseInt(cmd.getOptionValue("min-pool-size", "100")))
-                    .maxPoolSize(Integer.parseInt(cmd.getOptionValue("max-pool-size", "200")))
+                    .minPoolSize(minPoolSize)
+                    .maxPoolSize(maxPoolSize)
                     .maxLifetimeSeconds(Integer.parseInt(cmd.getOptionValue("max-lifetime", "1800")))
                     .leakDetectionThresholdSeconds(Integer.parseInt(cmd.getOptionValue("leak-detection-threshold", "60")))
                     .idleCheckIntervalSeconds(Integer.parseInt(cmd.getOptionValue("idle-check-interval", "30")))
                     .idleTimeoutSeconds(Integer.parseInt(cmd.getOptionValue("idle-timeout", "30")))
                     .keepaliveTimeSeconds(Integer.parseInt(cmd.getOptionValue("keepalive-time", "30")))
                     .driverPath(cmd.getOptionValue("driver-path"))
+                    .tableCount(Integer.parseInt(cmd.getOptionValue("table-count", "1")))
+                    .preloadRows(Long.parseLong(cmd.getOptionValue("preload-rows", "0")))
+                    .updatePct(Integer.parseInt(cmd.getOptionValue("update-pct", "20")))
+                    .tablespace(cmd.getOptionValue("tablespace", "IOPS_DATA"))
+                    .ioIntensive(ioIntensive)
+                    .workUnit(workUnit)
                     .build();
 
+            validateCommonOptions(cmd, config);
             MultiDBLoadTester tester = new MultiDBLoadTester(config);
 
-            // DDL 출력 모드
             if (cmd.hasOption("print-ddl")) {
                 tester.printDDL();
                 return;
             }
 
-            // 테스트 실행
+            int threadCount = Integer.parseInt(cmd.getOptionValue("thread-count", "100"));
+            int warmupSeconds = Integer.parseInt(cmd.getOptionValue("warmup", "30"));
+            int rampUpSeconds = Integer.parseInt(cmd.getOptionValue("ramp-up", "0"));
+            WorkMode mode = WorkMode.fromString(cmd.getOptionValue("mode", "full"));
+            validateRunOptions(cmd, config, threadCount, warmupSeconds, rampUpSeconds, mode);
+
             tester.runLoadTest(
-                    Integer.parseInt(cmd.getOptionValue("thread-count", "100")),
+                    threadCount,
                     Integer.parseInt(cmd.getOptionValue("test-duration", "300")),
-                    WorkMode.fromString(cmd.getOptionValue("mode", "full")),
+                    mode,
                     cmd.hasOption("truncate"),
+                    cmd.hasOption("prepare-only"),
                     Double.parseDouble(cmd.getOptionValue("monitor-interval", "1.0")),
                     Integer.parseInt(cmd.getOptionValue("sub-second-interval", "100")),
-                    Integer.parseInt(cmd.getOptionValue("warmup", "30")),
-                    Integer.parseInt(cmd.getOptionValue("ramp-up", "0")),
+                    warmupSeconds,
+                    rampUpSeconds,
                     Integer.parseInt(cmd.getOptionValue("target-tps", "0")),
                     Integer.parseInt(cmd.getOptionValue("batch-size", "1")),
                     cmd.getOptionValue("output-format"),
@@ -353,13 +438,63 @@ public class MultiDBLoadTester {
             System.err.println("Error: " + e.getMessage());
             printHelp(options);
             System.exit(1);
+        } catch (RuntimeException e) {
+            System.err.println("Error: " + e.getMessage());
+            System.exit(1);
+        }
+    }
+
+    private static void validateCommonOptions(CommandLine cmd, DatabaseConfig config) {
+        TableRegistry.tableNames(config.getTableCount(), config.isIoIntensive());
+        if (config.getPreloadRows() < 0) {
+            throw new IllegalArgumentException("preload-rows must be zero or greater");
+        }
+        if (config.getUpdatePct() < 0 || config.getUpdatePct() > 100) {
+            throw new IllegalArgumentException("update-pct must be between 0 and 100");
+        }
+        if (!"oracle".equalsIgnoreCase(config.getDbType()) && cmd.hasOption("tablespace")) {
+            throw new IllegalArgumentException("tablespace is only supported for Oracle");
+        }
+        if ("oracle".equalsIgnoreCase(config.getDbType())) {
+            TableRegistry.validateTablespace(config.getTablespace());
+        }
+        if (config.getWorkUnit() < 1 || config.getWorkUnit() > 4096) {
+            throw new IllegalArgumentException("work-unit must be between 1 and 4096");
+        }
+        if (!config.isIoIntensive() && cmd.hasOption("work-unit")) {
+            throw new IllegalArgumentException("work-unit requires io-intensive");
+        }
+        if (config.isIoIntensive() && config.getPreloadRows() > 0 &&
+                config.getPreloadRows() < config.getWorkUnit()) {
+            throw new IllegalArgumentException("preload-rows must be greater than or equal to work-unit");
+        }
+    }
+
+    private static void validateRunOptions(CommandLine cmd, DatabaseConfig config, int threadCount,
+                                           int warmupSeconds, int rampUpSeconds, WorkMode mode) {
+        if (threadCount < 1) {
+            throw new IllegalArgumentException("thread-count must be greater than zero");
+        }
+        if (threadCount < config.getTableCount()) {
+            throw new IllegalArgumentException("thread-count must be greater than or equal to table-count");
+        }
+        if (warmupSeconds < 0 || rampUpSeconds < 0) {
+            throw new IllegalArgumentException("warmup and ramp-up must be zero or greater");
+        }
+        if (rampUpSeconds > warmupSeconds) {
+            throw new IllegalArgumentException("ramp-up must be less than or equal to warmup");
+        }
+        if (config.isIoIntensive() && mode != WorkMode.READ_WRITE) {
+            throw new IllegalArgumentException("io-intensive requires --mode read-write");
+        }
+        if (mode != WorkMode.READ_WRITE && cmd.hasOption("update-pct")) {
+            logger.warn("update-pct is only used by read-write mode and will be ignored");
         }
     }
 
     private static Options buildOptions() {
         Options options = new Options();
 
-        // 필수 옵션
         options.addOption(Option.builder().longOpt("db-type")
                 .hasArg().desc("Database type: oracle, postgresql, mysql, sqlserver, tibero, db2, singlestore").build());
         options.addOption(Option.builder().longOpt("host")
@@ -369,7 +504,6 @@ public class MultiDBLoadTester {
         options.addOption(Option.builder().longOpt("password")
                 .hasArg().desc("Database password").build());
 
-        // 연결 옵션
         options.addOption(Option.builder().longOpt("port")
                 .hasArg().desc("Database port").build());
         options.addOption(Option.builder().longOpt("database")
@@ -377,49 +511,58 @@ public class MultiDBLoadTester {
         options.addOption(Option.builder().longOpt("sid")
                 .hasArg().desc("SID (Oracle, Tibero) - legacy SID format").build());
         options.addOption(Option.builder().longOpt("service-name")
-                .hasArg().desc("Service name (Oracle, Tibero) - service name format").build());
+                .hasArg().desc("Service Name (Oracle, Tibero) - service name format").build());
         options.addOption(Option.builder().longOpt("jdbc-url")
                 .hasArg().desc("Direct JDBC URL (overrides host/port/database/sid/service-name)").build());
         options.addOption(Option.builder().longOpt("driver-path")
                 .hasArg().desc("External JDBC driver JAR path (overrides bundled driver)").build());
 
-        // 테스트 옵션
         options.addOption(Option.builder().longOpt("thread-count")
                 .hasArg().desc("Number of worker threads (default: 100)").build());
+        options.addOption(Option.builder().longOpt("table-count")
+                .hasArg().desc("Number of independent workload tables (default: 1)").build());
         options.addOption(Option.builder().longOpt("test-duration")
                 .hasArg().desc("Test duration in seconds (default: 300)").build());
         options.addOption(Option.builder().longOpt("mode")
-                .hasArg().desc("Work mode: full, insert-only, select-only, update-only, delete-only, mixed (default: full)").build());
+                .hasArg().desc("Work mode: full, insert-only, select-only, update-only, delete-only, mixed, read-write (default: full)").build());
         options.addOption(Option.builder().longOpt("truncate")
-                .desc("Truncate table before test (clears data, resets sequence)").build());
+                .desc("Truncate workload tables before test").build());
+        options.addOption(Option.builder().longOpt("preload-rows")
+                .hasArg().desc("Preload exact dense rows per table (default: 0)").build());
+        options.addOption(Option.builder().longOpt("prepare-only")
+                .desc("Prepare schema and data, then exit without running load").build());
+        options.addOption(Option.builder().longOpt("update-pct")
+                .hasArg().desc("UPDATE percentage for read-write mode (default: 20)").build());
+        options.addOption(Option.builder().longOpt("tablespace")
+                .hasArg().desc("Oracle tablespace (default: IOPS_DATA)").build());
+        options.addOption(Option.builder().longOpt("io-intensive")
+                .desc("Physical I/O profile with dedicated io_test tables and range work units").build());
+        options.addOption(Option.builder().longOpt("work-unit")
+                .hasArg().desc("Rows per io-intensive work unit (default: 64)").build());
 
-        // 워밍업 및 부하 제어
         options.addOption(Option.builder().longOpt("warmup")
                 .hasArg().desc("Warmup period in seconds (default: 30)").build());
         options.addOption(Option.builder().longOpt("ramp-up")
-                .hasArg().desc("Ramp-up period in seconds (default: 0)").build());
+                .hasArg().desc("Ramp-up period within warmup in seconds (default: 0)").build());
         options.addOption(Option.builder().longOpt("target-tps")
                 .hasArg().desc("Target TPS limit, 0 for unlimited (default: 0)").build());
         options.addOption(Option.builder().longOpt("batch-size")
                 .hasArg().desc("Batch insert size (default: 1)").build());
 
-        // 결과 출력
         options.addOption(Option.builder().longOpt("output-format")
                 .hasArg().desc("Output format: csv, json").build());
         options.addOption(Option.builder().longOpt("output-file")
                 .hasArg().desc("Output file path").build());
 
-        // 모니터링 옵션
         options.addOption(Option.builder().longOpt("monitor-interval")
                 .hasArg().desc("Monitor output interval in seconds (default: 1.0)").build());
         options.addOption(Option.builder().longOpt("sub-second-interval")
                 .hasArg().desc("Sub-second measurement window in ms (default: 100)").build());
 
-        // 풀 설정
         options.addOption(Option.builder().longOpt("min-pool-size")
-                .hasArg().desc("Minimum pool size (default: 100)").build());
+                .hasArg().desc("Minimum pool size (default: 32 for MySQL, 100 otherwise)").build());
         options.addOption(Option.builder().longOpt("max-pool-size")
-                .hasArg().desc("Maximum pool size (default: 200)").build());
+                .hasArg().desc("Maximum pool size (default: 32 for MySQL, 200 otherwise)").build());
         options.addOption(Option.builder().longOpt("max-lifetime")
                 .hasArg().desc("Connection max lifetime in seconds (default: 1800)").build());
         options.addOption(Option.builder().longOpt("leak-detection-threshold")
@@ -431,7 +574,6 @@ public class MultiDBLoadTester {
         options.addOption(Option.builder().longOpt("keepalive-time")
                 .hasArg().desc("Keepalive interval for idle connections in seconds (default: 30, min: 30)").build());
 
-        // 기타
         options.addOption(Option.builder().longOpt("print-ddl")
                 .desc("Print DDL and exit").build());
         options.addOption(Option.builder("h").longOpt("help")
@@ -452,20 +594,16 @@ public class MultiDBLoadTester {
         formatter.printHelp("java -jar multi-db-load-tester.jar", options, true);
         System.out.println();
         System.out.println("Examples:");
-        System.out.println("  # Oracle test (SID format)");
+        System.out.println("  # Oracle multi-table read-write test");
         System.out.println("  java -jar multi-db-load-tester.jar --db-type oracle --host localhost \\");
-        System.out.println("      --port 1521 --sid ORCL --user test --password pass \\");
-        System.out.println("      --thread-count 100 --test-duration 60");
+        System.out.println("      --port 1521 --service-name PDB1 --user test --password pass \\");
+        System.out.println("      --table-count 16 --preload-rows 10000 --truncate --tablespace IOPS_DATA \\");
+        System.out.println("      --thread-count 64 --mode read-write --update-pct 20 --test-duration 300");
         System.out.println();
-        System.out.println("  # Oracle test (Service Name format)");
+        System.out.println("  # Prepare schema and data without running load");
         System.out.println("  java -jar multi-db-load-tester.jar --db-type oracle --host localhost \\");
-        System.out.println("      --port 1521 --service-name XEPDB1 --user test --password pass \\");
-        System.out.println("      --thread-count 100 --test-duration 60");
-        System.out.println();
-        System.out.println("  # PostgreSQL with warmup and rate limiting");
-        System.out.println("  java -jar multi-db-load-tester.jar --db-type postgresql --host localhost \\");
-        System.out.println("      --port 5432 --database testdb --user test --password pass \\");
-        System.out.println("      --warmup 30 --target-tps 5000 --thread-count 200");
+        System.out.println("      --service-name PDB1 --user test --password pass \\");
+        System.out.println("      --table-count 4 --preload-rows 1000 --prepare-only --truncate");
         System.out.println();
         System.out.println("  # Direct JDBC URL");
         System.out.println("  java -jar multi-db-load-tester.jar --db-type oracle \\");

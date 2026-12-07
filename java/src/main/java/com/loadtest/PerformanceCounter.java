@@ -2,13 +2,12 @@ package com.loadtest;
 
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
 
-/**
- * 스레드 안전 성능 카운터 - 1초 이내 측정 지원
- */
 public class PerformanceCounter {
     private final AtomicLong totalInserts = new AtomicLong(0);
     private final AtomicLong totalSelects = new AtomicLong(0);
@@ -16,26 +15,26 @@ public class PerformanceCounter {
     private final AtomicLong totalDeletes = new AtomicLong(0);
     private final AtomicLong totalTransactions = new AtomicLong(0);
     private final AtomicLong totalErrors = new AtomicLong(0);
+    private final AtomicLong totalMisses = new AtomicLong(0);
     private final AtomicLong verificationFailures = new AtomicLong(0);
     private final AtomicLong connectionRecreates = new AtomicLong(0);
+    private final ConcurrentHashMap<String, LongAdder> tableTransactions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> tableErrors = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, LongAdder> tableMisses = new ConcurrentHashMap<>();
 
     private final long startTime;
 
-    // 워밍업 관련
     private volatile Long warmupEndTime = null;
     private final AtomicLong postWarmupTransactions = new AtomicLong(0);
     private volatile Long postWarmupStartTime = null;
 
-    // Sub-second 측정
     private final int subSecondWindowMs;
     private final ConcurrentLinkedDeque<Long> recentTransactions = new ConcurrentLinkedDeque<>();
 
-    // 레이턴시 측정
     private final ConcurrentLinkedDeque<Double> latencies = new ConcurrentLinkedDeque<>();
     private static final int MAX_LATENCIES = 10000;
     private final ReentrantLock latencyLock = new ReentrantLock();
 
-    // 구간별 통계
     private volatile long lastCheckTime;
     private volatile long lastTransactions;
     private volatile long lastInserts;
@@ -43,8 +42,8 @@ public class PerformanceCounter {
     private volatile long lastUpdates;
     private volatile long lastDeletes;
     private volatile long lastErrors;
+    private volatile long lastMisses;
 
-    // 시계열 데이터
     private final List<Map<String, Object>> timeSeries = Collections.synchronizedList(new ArrayList<>());
 
     public PerformanceCounter() {
@@ -66,19 +65,22 @@ public class PerformanceCounter {
         return System.currentTimeMillis() < warmupEndTime;
     }
 
-    /**
-     * warmup 기간이 설정되어 있는지 확인 (warmup > 0)
-     */
     public boolean hasWarmupConfig() {
         return warmupEndTime != null;
     }
 
     public void recordTransaction(double latencyMs) {
+        recordTransaction(null, latencyMs);
+    }
+
+    public void recordTransaction(String tableName, double latencyMs) {
         long currentTime = System.currentTimeMillis();
 
         totalTransactions.incrementAndGet();
+        if (tableName != null) {
+            tableTransactions.computeIfAbsent(tableName, key -> new LongAdder()).increment();
+        }
 
-        // 워밍업 이후 통계
         if (warmupEndTime != null && currentTime >= warmupEndTime) {
             if (postWarmupStartTime == null) {
                 postWarmupStartTime = currentTime;
@@ -86,7 +88,6 @@ public class PerformanceCounter {
             postWarmupTransactions.incrementAndGet();
         }
 
-        // 최근 트랜잭션 기록 (1초 윈도우)
         recentTransactions.addLast(currentTime);
         long cutoff = currentTime - 1000;
         while (!recentTransactions.isEmpty()) {
@@ -98,7 +99,6 @@ public class PerformanceCounter {
             }
         }
 
-        // 레이턴시 기록 (warmup 중이면 제외)
         if (latencyMs > 0 && (warmupEndTime == null || currentTime >= warmupEndTime)) {
             latencyLock.lock();
             try {
@@ -133,7 +133,39 @@ public class PerformanceCounter {
     }
 
     public void incrementError() {
+        incrementError(null);
+    }
+
+    public void incrementError(String tableName) {
         totalErrors.incrementAndGet();
+        if (tableName != null) {
+            tableErrors.computeIfAbsent(tableName, key -> new LongAdder()).increment();
+        }
+    }
+
+    public void incrementMiss(String tableName) {
+        totalMisses.incrementAndGet();
+        if (tableName != null) {
+            tableMisses.computeIfAbsent(tableName, key -> new LongAdder()).increment();
+        }
+    }
+
+    public Map<String, Map<String, Object>> getPerTableStatistics(Map<String, Integer> workerCounts) {
+        Map<String, Map<String, Object>> result = new TreeMap<>();
+        Set<String> tableNames = new TreeSet<>();
+        tableNames.addAll(workerCounts.keySet());
+        tableNames.addAll(tableTransactions.keySet());
+        tableNames.addAll(tableErrors.keySet());
+        tableNames.addAll(tableMisses.keySet());
+        for (String tableName : tableNames) {
+            Map<String, Object> values = new LinkedHashMap<>();
+            values.put("workers", workerCounts.getOrDefault(tableName, 0));
+            values.put("transactions", tableTransactions.getOrDefault(tableName, new LongAdder()).sum());
+            values.put("errors", tableErrors.getOrDefault(tableName, new LongAdder()).sum());
+            values.put("misses", tableMisses.getOrDefault(tableName, new LongAdder()).sum());
+            result.put(tableName, values);
+        }
+        return result;
     }
 
     public void incrementVerificationFailure() {
@@ -148,7 +180,6 @@ public class PerformanceCounter {
         long currentTime = System.currentTimeMillis();
         long cutoff = currentTime - 1000;
 
-        // 오래된 항목 제거
         while (!recentTransactions.isEmpty()) {
             Long first = recentTransactions.peekFirst();
             if (first != null && first < cutoff) {
@@ -217,6 +248,7 @@ public class PerformanceCounter {
         long currentUpdates = totalUpdates.get();
         long currentDeletes = totalDeletes.get();
         long currentErrors = totalErrors.get();
+        long currentMisses = totalMisses.get();
 
         double intervalTime = (currentTime - lastCheckTime) / 1000.0;
         long intervalTransactions = currentTransactions - lastTransactions;
@@ -225,6 +257,7 @@ public class PerformanceCounter {
         long intervalUpdates = currentUpdates - lastUpdates;
         long intervalDeletes = currentDeletes - lastDeletes;
         long intervalErrors = currentErrors - lastErrors;
+        long intervalMisses = currentMisses - lastMisses;
 
         lastCheckTime = currentTime;
         lastTransactions = currentTransactions;
@@ -233,6 +266,7 @@ public class PerformanceCounter {
         lastUpdates = currentUpdates;
         lastDeletes = currentDeletes;
         lastErrors = currentErrors;
+        lastMisses = currentMisses;
 
         double intervalTps = intervalTime > 0 ? intervalTransactions / intervalTime : 0;
 
@@ -244,6 +278,7 @@ public class PerformanceCounter {
         stats.put("intervalUpdates", intervalUpdates);
         stats.put("intervalDeletes", intervalDeletes);
         stats.put("intervalErrors", intervalErrors);
+        stats.put("intervalMisses", intervalMisses);
         stats.put("intervalTps", Math.round(intervalTps * 100.0) / 100.0);
         return stats;
     }
@@ -262,6 +297,7 @@ public class PerformanceCounter {
         record.put("totalUpdates", stats.get("totalUpdates"));
         record.put("totalDeletes", stats.get("totalDeletes"));
         record.put("totalErrors", stats.get("totalErrors"));
+        record.put("totalMisses", stats.get("totalMisses"));
         record.put("realtimeTps", stats.get("realtimeTps"));
         record.put("avgTps", stats.get("avgTps"));
         record.put("latencyAvg", Math.round(latencyStats.get("avg") * 100.0) / 100.0);
@@ -295,6 +331,8 @@ public class PerformanceCounter {
         stats.put("totalDeletes", totalDeletes.get());
         stats.put("totalTransactions", transactions);
         stats.put("totalErrors", totalErrors.get());
+        stats.put("totalMisses", totalMisses.get());
+        stats.put("activeTables", tableTransactions.size());
         stats.put("verificationFailures", verificationFailures.get());
         stats.put("connectionRecreates", connectionRecreates.get());
         stats.put("elapsedSeconds", Math.round(elapsedTime * 100.0) / 100.0);
@@ -309,7 +347,6 @@ public class PerformanceCounter {
         return new ArrayList<>(timeSeries);
     }
 
-    // Getters for direct access
     public long getTotalInserts() {
         return totalInserts.get();
     }
@@ -332,6 +369,10 @@ public class PerformanceCounter {
 
     public long getTotalErrors() {
         return totalErrors.get();
+    }
+
+    public long getTotalMisses() {
+        return totalMisses.get();
     }
 
     public long getStartTime() {

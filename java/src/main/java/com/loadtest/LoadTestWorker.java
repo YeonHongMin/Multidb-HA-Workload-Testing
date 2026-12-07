@@ -10,18 +10,20 @@ import java.util.Random;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * 부하 테스트 워커 - 전체 기능 지원
- */
 public class LoadTestWorker implements Callable<Integer> {
     private static final Logger logger = LoggerFactory.getLogger(LoadTestWorker.class);
-    private static final long ERROR_LOG_INTERVAL_MS = 10000;  // 에러 로그 출력 간격 (10초)
+    private static final long ERROR_LOG_INTERVAL_MS = 10000;
 
     private final DatabaseAdapter dbAdapter;
     private final Instant endTime;
     private final WorkMode mode;
-    private long maxIdCache;
+    private final String tableName;
+    private final long minId;
+    private final long maxId;
     private final int batchSize;
+    private final int updatePct;
+    private final boolean ioIntensive;
+    private final int workUnit;
     private final RateLimiter rateLimiter;
     private final PerformanceCounter perfCounter;
     private final AtomicBoolean shutdownRequested;
@@ -31,35 +33,35 @@ public class LoadTestWorker implements Callable<Integer> {
     private long lastErrorLogTime = 0;
     private int suppressedErrorCount = 0;
     private static final int MAX_CONNECTION_RETRIES = 3;
-    private static final long MAX_BACKOFF_MS = 5000;  // 최대 백오프 5초
-    private long currentBackoffMs = 100;  // 초기 백오프 100ms
+    private static final long MAX_BACKOFF_MS = 5000;
+    private long currentBackoffMs = 100;
 
     public LoadTestWorker(int workerId, DatabaseAdapter dbAdapter, Instant endTime,
-                          WorkMode mode, long maxIdCache, int batchSize,
-                          RateLimiter rateLimiter, PerformanceCounter perfCounter,
-                          AtomicBoolean shutdownRequested) {
+                          WorkMode mode, WorkloadTable workloadTable, int batchSize, int updatePct,
+                          boolean ioIntensive, int workUnit, RateLimiter rateLimiter,
+                          PerformanceCounter perfCounter, AtomicBoolean shutdownRequested) {
         this.dbAdapter = dbAdapter;
         this.endTime = endTime;
         this.mode = mode;
-        this.maxIdCache = maxIdCache;
+        this.tableName = workloadTable.getTableName();
+        this.minId = workloadTable.getStats().getMinId();
+        this.maxId = workloadTable.getStats().getMaxId();
         this.batchSize = batchSize;
+        this.updatePct = updatePct;
+        this.ioIntensive = ioIntensive;
+        this.workUnit = workUnit;
         this.rateLimiter = rateLimiter;
         this.perfCounter = perfCounter;
         this.shutdownRequested = shutdownRequested;
         this.threadName = String.format("Worker-%04d", workerId);
     }
 
-    /**
-     * 유효한 커넥션 획득 (재시도 + 지수 백오프 로직 포함)
-     * DB 재시작 시 풀에서 죽은 커넥션을 가져올 수 있으므로 유효성 검증 후 반환
-     */
     private Connection getValidConnection() throws SQLException {
         for (int retry = 0; retry < MAX_CONNECTION_RETRIES; retry++) {
             try {
                 Connection conn = dbAdapter.getConnection();
                 try {
                     if (conn.isValid(2)) {
-                        // 성공 시 백오프 리셋
                         currentBackoffMs = 100;
                         return conn;
                     }
@@ -73,11 +75,9 @@ public class LoadTestWorker implements Callable<Integer> {
                     perfCounter.incrementConnectionRecreate();
                 }
             } catch (SQLException e) {
-                // 커넥션 획득 실패 (DB 다운 등)
                 logger.debug("[{}] Failed to get connection: {}", threadName, e.getMessage());
             }
 
-            // 지수 백오프 적용 (재시도 전 대기)
             if (retry < MAX_CONNECTION_RETRIES - 1) {
                 try {
                     Thread.sleep(currentBackoffMs);
@@ -88,23 +88,14 @@ public class LoadTestWorker implements Callable<Integer> {
                 }
             }
         }
-        // 마지막 시도 - 예외 발생 허용
         return dbAdapter.getConnection();
     }
 
-    /**
-     * 백오프 리셋 (성공적인 트랜잭션 후 호출)
-     */
     private void resetBackoff() {
         currentBackoffMs = 100;
     }
 
-    /**
-     * 에러 로그 빈도 제한 - 10초에 1회만 출력, 나머지는 DEBUG 레벨
-     * Connection is closed 등 무시할 에러는 로그 출력 안함
-     */
     private void logError(String operation, String message) {
-        // 무시할 에러 패턴 (콘솔 출력 안함, 로그 파일에만 기록)
         if (message != null && (
                 message.contains("Connection is closed") ||
                 message.contains("connection is closed") ||
@@ -135,121 +126,188 @@ public class LoadTestWorker implements Callable<Integer> {
     private boolean executeInsert(Connection conn) {
         long startTime = System.nanoTime();
         try {
-            String threadId = threadName;
             String randomData = dbAdapter.generateRandomData(500);
 
             if (batchSize > 1) {
-                int count = dbAdapter.executeBatchInsert(conn, threadId, batchSize);
+                int count = dbAdapter.executeBatchInsert(conn, tableName, threadName, batchSize);
                 perfCounter.incrementInsert(count);
             } else {
-                dbAdapter.executeInsert(conn, threadId, randomData);
+                dbAdapter.executeInsert(conn, tableName, threadName, randomData);
                 perfCounter.incrementInsert();
             }
 
             dbAdapter.commit(conn);
 
             double latencyMs = (System.nanoTime() - startTime) / 1_000_000.0;
-            perfCounter.recordTransaction(latencyMs);
+            perfCounter.recordTransaction(tableName, latencyMs);
             transactionCount++;
             return true;
         } catch (SQLException e) {
             logError("Insert", e.getMessage());
-            perfCounter.incrementError();
+            perfCounter.incrementError(tableName);
             dbAdapter.rollback(conn);
             return false;
         }
     }
 
-    private boolean executeSelect(Connection conn, long maxId) {
+    private boolean executeSelect(Connection conn) {
         long startTime = System.nanoTime();
         try {
-            dbAdapter.executeRandomSelect(conn, maxId);
+            Object[] result = dbAdapter.executeRandomSelect(conn, tableName, minId, maxId);
             perfCounter.incrementSelect();
+            if (result == null) {
+                perfCounter.incrementMiss(tableName);
+                return true;
+            }
 
             double latencyMs = (System.nanoTime() - startTime) / 1_000_000.0;
-            perfCounter.recordTransaction(latencyMs);
+            perfCounter.recordTransaction(tableName, latencyMs);
             transactionCount++;
             return true;
         } catch (SQLException e) {
             logError("Select", e.getMessage());
-            perfCounter.incrementError();
+            perfCounter.incrementError(tableName);
             return false;
         }
     }
 
-    private boolean executeUpdate(Connection conn, long maxId) {
+    private boolean executeUpdate(Connection conn) {
         long startTime = System.nanoTime();
         try {
-            long recordId = dbAdapter.getRandomId(maxId);
+            long recordId = dbAdapter.getRandomId(minId, maxId);
             if (recordId <= 0) {
-                return true;  // 데이터 없음, 스킵
+                perfCounter.incrementMiss(tableName);
+                return true;
             }
-            dbAdapter.executeUpdate(conn, recordId);
+            boolean updated = dbAdapter.executeUpdate(conn, tableName, recordId);
+            if (!updated) {
+                perfCounter.incrementMiss(tableName);
+                return true;
+            }
             dbAdapter.commit(conn);
             perfCounter.incrementUpdate();
 
             double latencyMs = (System.nanoTime() - startTime) / 1_000_000.0;
-            perfCounter.recordTransaction(latencyMs);
+            perfCounter.recordTransaction(tableName, latencyMs);
             transactionCount++;
             return true;
         } catch (SQLException e) {
             logError("Update", e.getMessage());
-            perfCounter.incrementError();
+            perfCounter.incrementError(tableName);
             dbAdapter.rollback(conn);
             return false;
         }
     }
 
-    private boolean executeDelete(Connection conn, long maxId) {
+    private boolean executeSelectWorkUnit(Connection conn) {
         long startTime = System.nanoTime();
         try {
-            long recordId = dbAdapter.getRandomId(maxId);
-            if (recordId <= 0) {
-                return true;  // 데이터 없음, 스킵
+            int rows = dbAdapter.executeSelectWorkUnit(conn, tableName, firstWorkUnitId(), workUnit);
+            perfCounter.incrementSelect();
+            if (rows != workUnit) {
+                perfCounter.incrementMiss(tableName);
+                return true;
             }
-            dbAdapter.executeDelete(conn, recordId);
+
+            double latencyMs = (System.nanoTime() - startTime) / 1_000_000.0;
+            perfCounter.recordTransaction(tableName, latencyMs);
+            transactionCount++;
+            return true;
+        } catch (SQLException e) {
+            logError("Select work unit", e.getMessage());
+            perfCounter.incrementError(tableName);
+            return false;
+        }
+    }
+
+    private boolean executeUpdateWorkUnit(Connection conn) {
+        long startTime = System.nanoTime();
+        try {
+            int rows = dbAdapter.executeUpdateWorkUnit(conn, tableName, firstWorkUnitId(), workUnit);
+            if (rows != workUnit) {
+                dbAdapter.rollback(conn);
+                perfCounter.incrementMiss(tableName);
+                return true;
+            }
+            dbAdapter.commit(conn);
+            perfCounter.incrementUpdate();
+
+            double latencyMs = (System.nanoTime() - startTime) / 1_000_000.0;
+            perfCounter.recordTransaction(tableName, latencyMs);
+            transactionCount++;
+            return true;
+        } catch (SQLException e) {
+            logError("Update work unit", e.getMessage());
+            perfCounter.incrementError(tableName);
+            dbAdapter.rollback(conn);
+            return false;
+        }
+    }
+
+    private long firstWorkUnitId() {
+        long maxFirstId = maxId - workUnit + 1;
+        return minId + random.nextLong(maxFirstId - minId + 1);
+    }
+
+    private boolean executeDelete(Connection conn) {
+        long startTime = System.nanoTime();
+        try {
+            long recordId = dbAdapter.getRandomId(minId, maxId);
+            if (recordId <= 0) {
+                perfCounter.incrementMiss(tableName);
+                return true;
+            }
+            boolean deleted = dbAdapter.executeDelete(conn, tableName, recordId);
+            if (!deleted) {
+                perfCounter.incrementMiss(tableName);
+                return true;
+            }
             dbAdapter.commit(conn);
             perfCounter.incrementDelete();
 
             double latencyMs = (System.nanoTime() - startTime) / 1_000_000.0;
-            perfCounter.recordTransaction(latencyMs);
+            perfCounter.recordTransaction(tableName, latencyMs);
             transactionCount++;
             return true;
         } catch (SQLException e) {
             logError("Delete", e.getMessage());
-            perfCounter.incrementError();
+            perfCounter.incrementError(tableName);
             dbAdapter.rollback(conn);
             return false;
         }
     }
 
-    private boolean executeMixed(Connection conn, long maxId) {
-        // INSERT 60%, SELECT 20%, UPDATE 15%, DELETE 5%
+    private boolean executeMixed(Connection conn) {
         double rand = random.nextDouble();
         if (rand < 0.60) {
             return executeInsert(conn);
         } else if (rand < 0.80) {
-            return executeSelect(conn, maxId);
+            return executeSelect(conn);
         } else if (rand < 0.95) {
-            return executeUpdate(conn, maxId);
+            return executeUpdate(conn);
         } else {
-            return executeDelete(conn, maxId);
+            return executeDelete(conn);
         }
+    }
+
+    private boolean executeReadWrite(Connection conn) {
+        boolean update = random.nextInt(100) < updatePct;
+        if (ioIntensive) {
+            return update ? executeUpdateWorkUnit(conn) : executeSelectWorkUnit(conn);
+        }
+        return update ? executeUpdate(conn) : executeSelect(conn);
     }
 
     private boolean executeFull(Connection conn) {
         long startTime = System.nanoTime();
         try {
-            String threadId = threadName;
             String randomData = dbAdapter.generateRandomData(500);
 
-            // INSERT
-            long newId = dbAdapter.executeInsert(conn, threadId, randomData);
+            long newId = dbAdapter.executeInsert(conn, tableName, threadName, randomData);
             perfCounter.incrementInsert();
             dbAdapter.commit(conn);
 
-            // SELECT and verify
-            Object[] result = dbAdapter.executeSelect(conn, newId);
+            Object[] result = dbAdapter.executeSelect(conn, tableName, newId);
             perfCounter.incrementSelect();
 
             if (result == null || !result[0].equals(newId)) {
@@ -257,23 +315,29 @@ public class LoadTestWorker implements Callable<Integer> {
                 return false;
             }
 
-            // UPDATE
-            dbAdapter.executeUpdate(conn, newId);
+            boolean updated = dbAdapter.executeUpdate(conn, tableName, newId);
+            if (!updated) {
+                perfCounter.incrementVerificationFailure();
+                return false;
+            }
             perfCounter.incrementUpdate();
             dbAdapter.commit(conn);
 
-            // DELETE
-            dbAdapter.executeDelete(conn, newId);
+            boolean deleted = dbAdapter.executeDelete(conn, tableName, newId);
+            if (!deleted) {
+                perfCounter.incrementVerificationFailure();
+                return false;
+            }
             perfCounter.incrementDelete();
             dbAdapter.commit(conn);
 
             double latencyMs = (System.nanoTime() - startTime) / 1_000_000.0;
-            perfCounter.recordTransaction(latencyMs);
+            perfCounter.recordTransaction(tableName, latencyMs);
             transactionCount++;
             return true;
         } catch (SQLException e) {
             logError("Transaction", e.getMessage());
-            perfCounter.incrementError();
+            perfCounter.incrementError(tableName);
             dbAdapter.rollback(conn);
             return false;
         }
@@ -282,48 +346,31 @@ public class LoadTestWorker implements Callable<Integer> {
     @Override
     public Integer call() {
         Thread.currentThread().setName(threadName);
-        logger.info("[{}] Starting (mode: {})", threadName, mode.getValue());
+        logger.info("[{}] Starting (mode: {}, table: {})", threadName, mode.getValue(), tableName);
 
         int consecutiveErrors = 0;
-        long maxId = maxIdCache;
 
         while (Instant.now().isBefore(endTime)) {
-            // Graceful shutdown check
             if (shutdownRequested.get()) {
                 break;
             }
 
-            // Rate limiting
             if (rateLimiter != null && !rateLimiter.acquire(500)) {
                 continue;
             }
 
             Connection connection = null;
             try {
-                // 매 트랜잭션마다 새 커넥션 획득 및 유효성 검증
-                // (워커가 커넥션을 장기간 점유하면 HikariCP의 Apparent connection leak 경고가 발생)
                 connection = getValidConnection();
-
-                // For modes that need existing data, check maxId (매 100회마다 갱신)
-                boolean needsData = (mode == WorkMode.SELECT_ONLY || mode == WorkMode.UPDATE_ONLY ||
-                                     mode == WorkMode.DELETE_ONLY || mode == WorkMode.MIXED);
-                if (needsData && (maxId == 0 || transactionCount % 100 == 0)) {
-                    maxId = dbAdapter.getMaxId(connection);
-                    if (maxId == 0) {
-                        dbAdapter.releaseConnection(connection, false);
-                        connection = null;
-                        Thread.sleep(1000);
-                        continue;
-                    }
-                }
 
                 boolean success;
                 switch (mode) {
                     case INSERT_ONLY -> success = executeInsert(connection);
-                    case SELECT_ONLY -> success = executeSelect(connection, maxId);
-                    case UPDATE_ONLY -> success = executeUpdate(connection, maxId);
-                    case DELETE_ONLY -> success = executeDelete(connection, maxId);
-                    case MIXED -> success = executeMixed(connection, maxId);
+                    case SELECT_ONLY -> success = executeSelect(connection);
+                    case UPDATE_ONLY -> success = executeUpdate(connection);
+                    case DELETE_ONLY -> success = executeDelete(connection);
+                    case MIXED -> success = executeMixed(connection);
+                    case READ_WRITE -> success = executeReadWrite(connection);
                     default -> success = executeFull(connection);
                 }
 
@@ -331,7 +378,6 @@ public class LoadTestWorker implements Callable<Integer> {
                     consecutiveErrors++;
                     dbAdapter.releaseConnection(connection, true);
                     connection = null;
-                    // 연속 에러 시 지수 백오프 적용
                     if (consecutiveErrors >= 2) {
                         Thread.sleep(currentBackoffMs);
                         currentBackoffMs = Math.min(currentBackoffMs * 2, MAX_BACKOFF_MS);
@@ -339,21 +385,20 @@ public class LoadTestWorker implements Callable<Integer> {
                     }
                 } else {
                     consecutiveErrors = 0;
-                    resetBackoff();  // 성공 시 백오프 리셋
+                    resetBackoff();
                     dbAdapter.releaseConnection(connection, false);
                     connection = null;
                 }
 
             } catch (Exception e) {
                 logError("Connection", e.getMessage());
-                perfCounter.incrementError();
+                perfCounter.incrementError(tableName);
                 if (connection != null) {
                     dbAdapter.releaseConnection(connection, true);
                     connection = null;
                     perfCounter.incrementConnectionRecreate();
                 }
                 try {
-                    // 지수 백오프 적용
                     Thread.sleep(currentBackoffMs);
                     currentBackoffMs = Math.min(currentBackoffMs * 2, MAX_BACKOFF_MS);
                     consecutiveErrors = 0;
@@ -364,7 +409,7 @@ public class LoadTestWorker implements Callable<Integer> {
             }
         }
 
-        logger.info("[{}] Completed. Transactions: {}", threadName, transactionCount);
+        logger.info("[{}] Completed. Table: {}, Transactions: {}", threadName, tableName, transactionCount);
         return transactionCount;
     }
 }

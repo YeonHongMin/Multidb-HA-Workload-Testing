@@ -1,13 +1,18 @@
-# Multi-Database Load Tester (Java) v0.2.6
+# Multi-Database Load Tester (Java) v0.2.9
 
 High-performance multi-threaded database load testing tool supporting Oracle, PostgreSQL, MySQL, SQL Server, Tibero, IBM DB2, and SingleStore (HikariCP-based)
+
+[Documentation](docs/README.md) · [한국어 안내](docs/guides/readme-ko.md) · [User Manual](docs/guides/user-manual.md) · [API Reference](docs/reference/api.md) · [Troubleshooting](docs/guides/troubleshooting.md) · [Changelog](CHANGELOG.md)
 
 ## Key Features
 
 - **7 Database Support**: Oracle, PostgreSQL, MySQL, SQL Server, Tibero, IBM DB2, SingleStore
 - **HikariCP Connection Pool**: High-performance JDBC connection pooling
 - **High-Performance Multi-threading**: Up to 1,000 concurrent sessions supported
-- **6 Operation Modes**: full, insert-only, select-only, update-only, delete-only, mixed
+- **7 Operation Modes**: full, insert-only, select-only, update-only, delete-only, mixed, read-write
+- **Independent multiple tables**: Concurrent load distribution with `--table-count`, without DBMS-specific hash partitions
+- **Exact preload**: Fixed datasets with explicit IDs 1..N per table using `--preload-rows`
+- **Cross-DB physical I/O profiles**: Dedicated `io_test` tables and configurable range work units with `--io-intensive`
 - **Sub-second Transaction Measurement**: Real-time sub-second TPS monitoring
 - **Latency Measurement**: P50/P95/P99 response time statistics
 - **Warmup Period**: Statistics-excluded warmup support (default 30 seconds)
@@ -302,13 +307,13 @@ JVM heap memory adjustment is required for high-load testing:
 
 ```bash
 # Default execution (2GB heap)
-java -Xms1g -Xmx2g -jar multi-db-load-tester-0.2.6.jar ...
+java -Xms1g -Xmx2g -jar multi-db-load-tester-0.2.9.jar ...
 
 # High-load testing (4GB heap, 500+ threads)
-java -Xms2g -Xmx4g -jar multi-db-load-tester-0.2.6.jar ...
+java -Xms2g -Xmx4g -jar multi-db-load-tester-0.2.9.jar ...
 
 # Ultra high-load testing (8GB heap, 1000+ threads)
-java -Xms4g -Xmx8g -XX:+UseG1GC -jar multi-db-load-tester-0.2.6.jar ...
+java -Xms4g -Xmx8g -XX:+UseG1GC -jar multi-db-load-tester-0.2.9.jar ...
 ```
 
 #### Recommended Resources by Thread Count
@@ -350,7 +355,7 @@ All JDBC drivers are included in the `java/jre/` directory and automatically pac
 | PostgreSQL | postgresql-42.2.9.jar       | `java/jre/postgresql/`  |
 | MySQL      | mysql-connector-j-9.5.0.jar | `java/jre/mysql/`       |
 | SQL Server | mssql-jdbc-13.2.1.jre11.jar | `java/jre/sqlserver/`   |
-| Tibero     | tibero7-jdbc.jar            | `java/jre/tibero/`      |
+| Tibero     | tibero7-jdbc.jar + embedded tibero6-jdbc.jar fallback | `java/jre/tibero/` |
 | IBM DB2    | jcc-12.1.3.0.jar            | `java/jre/db2/`         |
 | SingleStore| singlestore-jdbc-1.2.1.jar  | `java/jre/singlestore/` |
 
@@ -390,7 +395,7 @@ mvn clean package -DskipTests
 
 ```bash
 # Default execution (start clean with --truncate, default warmup 30 seconds)
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host localhost --port 1521 --sid XEPDB1 \
     --user test_user --password test_pass \
@@ -399,7 +404,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
     --test-duration 60
 
 # Run without warmup
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host localhost --port 1521 --sid XEPDB1 \
     --user test_user --password test_pass \
@@ -414,7 +419,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 ### 3. Help
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar --help
+java -jar java/target/multi-db-load-tester-0.2.9.jar --help
 ```
 
 ---
@@ -428,11 +433,12 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar --help
 | `select-only` | SELECT only                                | Read performance measurement|
 | `update-only` | UPDATE → COMMIT                            | Update performance measurement|
 | `delete-only` | DELETE → COMMIT                            | Delete performance measurement|
-| `mixed`       | INSERT/UPDATE/DELETE mixed (60:20:15:5)    | Realistic workload simulation|
+| `mixed`       | INSERT/SELECT/UPDATE/DELETE mixed (60:20:15:5) | Realistic workload simulation|
+| `read-write`  | SELECT/UPDATE on existing rows (`--update-pct`) | Fixed-set steady-state measurement |
 
 ### ⚠️ Caution: When using update-only / delete-only / select-only modes
 
-`update-only`, `delete-only`, and `select-only` modes **require existing data**.
+`update-only`, `delete-only`, `select-only`, `mixed`, and `read-write` modes **require existing data in every target table**. `read-write` additionally requires dense IDs starting at 1 in every table.
 
 Since v0.2, if tables already exist, they are **automatically reused** (no DROP).
 Therefore, consecutive runs are possible without additional options.
@@ -441,7 +447,7 @@ Therefore, consecutive runs are possible without additional options.
 
 ```bash
 # Step 1: Insert data with insert-only (start clean with --truncate)
-java -jar target/multi-db-load-tester-0.2.6.jar \
+java -jar target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host 192.168.0.100 --port 1521 --sid ORCL \
     --user test --password pass \
@@ -451,7 +457,7 @@ java -jar target/multi-db-load-tester-0.2.6.jar \
     --warmup 10
 
 # Step 2: Run update-only (keep existing data without --truncate)
-java -jar target/multi-db-load-tester-0.2.6.jar \
+java -jar target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host 192.168.0.100 --port 1521 --sid ORCL \
     --user test --password pass \
@@ -460,7 +466,7 @@ java -jar target/multi-db-load-tester-0.2.6.jar \
     --warmup 10
 
 # Step 3: Run delete-only (keep existing data without --truncate)
-java -jar target/multi-db-load-tester-0.2.6.jar \
+java -jar target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host 192.168.0.100 --port 1521 --sid ORCL \
     --user test --password pass \
@@ -473,13 +479,96 @@ java -jar target/multi-db-load-tester-0.2.6.jar \
 
 ---
 
+## Multiple Tables and Fixed Datasets
+
+`--table-count N` creates N independent tables in one user/schema. Count 1 uses the existing `load_test`; higher counts use names such as `load_test_0001`. Explicit hash partitions are not used for Oracle, PostgreSQL, MySQL, or Tibero.
+
+Each worker is pinned to `(workerId - 1) % tableCount`, and `thread-count` must be at least `table-count`. `--preload-rows N` inserts explicit IDs 1..N rather than relying on sequences, then sets the next generated ID to N+1.
+
+```bash
+# Prepare 16 tables with 250,000 rows each
+java -jar target/multi-db-load-tester-0.2.9.jar \
+    --db-type oracle --host <host> --service-name PDB1 \
+    --user <user> --password <pass> --tablespace IOPS_DATA \
+    --table-count 16 --preload-rows 250000 --prepare-only --truncate \
+    --min-pool-size 16 --max-pool-size 16
+
+# Run 64 workers with 20% UPDATE against the prepared data
+java -jar target/multi-db-load-tester-0.2.9.jar \
+    --db-type oracle --host <host> --service-name PROD_PDB1 \
+    --user <user> --password <pass> --tablespace IOPS_DATA \
+    --table-count 16 --thread-count 64 --min-pool-size 64 --max-pool-size 64 \
+    --mode read-write --update-pct 20 --warmup 60 --test-duration 1800
+```
+
+`read-write` keeps row counts fixed. `insert-only` and `mixed` grow data, while `delete-only` depletes it, so do not compare them directly with fixed-set results. `--target-tps` is a global cap, not a constant request-arrival rate. Missing SELECT/UPDATE/DELETE targets are reported as `miss`, separately from errors.
+
+### Physical I/O profiles
+
+`--io-intensive` is available for `read-write` across the supported DB adapters. It uses separate `io_test` tables and range SELECT/UPDATE work units without changing standard `load_test` objects. Oracle uses `PCTFREE 99` and minimized records per block; MySQL uses InnoDB `COMPACT` tables with 4,000-character rows; PostgreSQL, SQL Server, Tibero, DB2, and SingleStore use DB-specific 4,000-character layouts. The default work unit is 64 rows and can be changed with `--work-unit`.
+
+```bash
+# Prepare a dedicated physical I/O data set
+java -jar target/multi-db-load-tester-0.2.9.jar \
+    --db-type oracle --host <host> --service-name <service> \
+    --user <user> --password <pass> --tablespace IOPS_DATA \
+    --table-count 16 --preload-rows <rows-per-table> --prepare-only \
+    --io-intensive --work-unit 64 --min-pool-size 16 --max-pool-size 16
+
+# Execute range work units with 20% UPDATE
+java -jar target/multi-db-load-tester-0.2.9.jar \
+    --db-type oracle --host <host> --service-name <service> \
+    --user <user> --password <pass> --tablespace IOPS_DATA \
+    --table-count 16 --thread-count 64 --min-pool-size 64 --max-pool-size 64 \
+    --mode read-write --update-pct 20 --warmup 60 --test-duration 300 \
+    --io-intensive --work-unit 64
+```
+
+The profile does not change DB cache, redo, durability, or OS direct-I/O settings. Runtime SELECT/UPDATE still uses buffered database paths and explicit commits. Use a dedicated test environment and compare actual segment sizes with the DB cache and AWR physical reads/writes; the option alone does not guarantee physical I/O. TPS counts **work units per second**, not individual rows, so do not compare it directly with single-row workloads.
+
+#### Use cases: maximum commit rate and commit + I/O stress
+
+Use the following two profiles for different goals. They are workload presets, not SQL hints or automatic database tuning. Prepare the data first, run as the dedicated application user, and leave `--target-tps` unset when measuring maximum achieved throughput.
+
+**1. Maximum completed commit rate**
+
+Replace the workload options in the execution example above with:
+
+```bash
+--io-intensive --mode read-write --update-pct 100 --work-unit 1
+```
+
+Every successful work unit updates one row and performs one explicit commit. With `error=0` and `miss=0`, post-warmup TPS represents client-observed, successfully completed update+commit work units per second. Verify the corresponding server-side commit and log-sync metrics before calling it the database's maximum commit rate. Increase worker and pool sizes in measured steps rather than assuming that more workers always increase throughput.
+
+**2. Larger changes and I/O pressure per commit**
+
+Use this profile in a separate run:
+
+```bash
+--io-intensive --mode read-write --update-pct 100 --work-unit 64
+```
+
+Each successful work unit updates a 64-row range and commits once. This can generate more redo and dirty buffers per commit and can increase log-sync and datafile write pressure. It can also reduce commit/s compared with `--work-unit 1`; that is a workload trade-off, not necessarily a regression.
+
+For a standard single-row reference, omit `--io-intensive` and run `--mode read-write --update-pct 100`. The standard path uses different `load_test` objects and payloads, so treat it as a reference workload rather than an isolated one-variable A/B experiment.
+
+For meaningful comparisons:
+
+- Keep table count, rows per table, workers, pool sizes, warmup, duration, DB cache, and durability settings fixed within each comparison series.
+- Compare `--work-unit 1` and `--work-unit 64` as separate workloads. Do not compare their TPS directly with single-row TPS or multiply work-unit TPS by the row count to claim equivalent row TPS.
+- Check Oracle user commits, redo size, and `log file sync`; SQL Server log-flush and `WRITELOG` metrics; or MySQL redo/binlog synchronization metrics alongside client results.
+- Confirm physical reads/writes with DB and OS metrics. Server-wide cumulative metrics can include other activity and are not proof that this test alone caused the load.
+- Do not relax redo, binlog, or durability settings for a baseline. Any separately approved configuration experiment must be labelled and restored afterward.
+
+---
+
 ## Database-Specific Examples
 
 ### Oracle
 
 ```bash
 # SID format
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host 192.168.0.100 --port 1521 --sid ORCL \
     --user test_user --password pass \
@@ -489,7 +578,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
     --warmup 30
 
 # Service Name format
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host 192.168.0.100 --port 1521 --service-name XEPDB1 \
     --user test_user --password pass \
@@ -502,7 +591,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 ### PostgreSQL
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type postgresql \
     --host localhost --port 5432 --database testdb \
     --user test_user --password pass \
@@ -515,7 +604,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 ### MySQL
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type mysql \
     --host localhost --port 3306 --database testdb \
     --user root --password pass \
@@ -525,12 +614,12 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
     --warmup 30
 ```
 
-> **Note**: MySQL connection pool size is limited to 32 by default.
+> **Note**: MySQL defaults to a 32-connection pool. Explicit `--min-pool-size` and `--max-pool-size` values are honored, including 48 and 64.
 
 ### SQL Server
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type sqlserver \
     --host localhost --port 1433 --database testdb \
     --user sa --password pass \
@@ -544,7 +633,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 
 ```bash
 # SID format
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type tibero \
     --host 192.168.0.140 --port 8629 --sid tibero \
     --user test_user --password pass \
@@ -554,7 +643,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
     --warmup 30
 
 # Service Name format
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type tibero \
     --host 192.168.0.140 --port 8629 --service-name tibero_svc \
     --user test_user --password pass \
@@ -564,10 +653,12 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
     --warmup 30
 ```
 
+The same CLI supports Tibero 6 and 7. The SID or service name must match the server's `DB_NAME` exactly, including case; a mismatch reports `JDBC-12079`. The bundled Tibero 7 driver is tried first. If it reports `JDBC-12030`, the tool automatically retries with the embedded Tibero 6 driver and converts a service-name URL to SID format. This fallback is error-driven and can also occur with a Tibero 7 server. An explicit `--driver-path` takes priority and disables auto-fallback.
+
 ### IBM DB2
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type db2 \
     --host localhost --port 50000 --database testdb \
     --user db2inst1 --password pass \
@@ -580,7 +671,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 ### SingleStore
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type singlestore \
     --host localhost --port 3306 --database testdb \
     --user root --password pass \
@@ -602,7 +693,7 @@ You can specify a direct JDBC URL for complex connection strings or RAC/SCAN env
 
 ```bash
 # Oracle RAC/SCAN environment
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --jdbc-url "jdbc:oracle:thin:@//scan-ip:1521/SERVICE_NAME" \
     --user test --password pass \
@@ -611,49 +702,49 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
     --test-duration 60
 
 # Oracle TNS format
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --jdbc-url "jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=host1)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=host2)(PORT=1521))(LOAD_BALANCE=yes)(CONNECT_DATA=(SERVICE_NAME=PROD)))" \
     --user test --password pass \
     --thread-count 100
 
 # PostgreSQL with SSL
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type postgresql \
     --jdbc-url "jdbc:postgresql://localhost:5432/testdb?ssl=true&sslmode=require" \
     --user test --password pass \
     --thread-count 50
 
 # MySQL with options
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type mysql \
     --jdbc-url "jdbc:mysql://localhost:3306/testdb?useSSL=false&serverTimezone=UTC&rewriteBatchedStatements=true" \
     --user root --password pass \
     --thread-count 50
 
 # SQL Server with instance name
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type sqlserver \
     --jdbc-url "jdbc:sqlserver://localhost\\SQLEXPRESS;databaseName=testdb;encrypt=false" \
     --user sa --password pass \
     --thread-count 100
 
 # Tibero
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type tibero \
     --jdbc-url "jdbc:tibero:thin:@//192.168.0.100:8629/tibero" \
     --user test --password pass \
     --thread-count 100
 
 # IBM DB2
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type db2 \
     --jdbc-url "jdbc:db2://localhost:50000/testdb:currentSchema=DB2INST1;" \
     --user db2inst1 --password pass \
     --thread-count 100
 
 # SingleStore
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type singlestore \
     --jdbc-url "jdbc:singlestore://localhost:3306/testdb?allowPublicKeyRetrieval=true" \
     --user root --password pass \
@@ -668,7 +759,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 
 ```bash
 # Delete existing data and start test from clean state
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host localhost --port 1521 --sid XEPDB1 \
     --user test --password pass \
@@ -682,7 +773,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 ### Warmup + Ramp-up + Rate Limiting
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type postgresql \
     --host localhost --port 5432 --database testdb \
     --user test --password pass \
@@ -697,7 +788,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 ### Batch INSERT
 
 ```bash
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type mysql \
     --host localhost --port 3306 --database testdb \
     --user root --password pass \
@@ -711,7 +802,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 
 ```bash
 # JSON format
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host localhost --port 1521 --sid XEPDB1 \
     --user test --password pass \
@@ -720,7 +811,7 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
     --output-file results/test_result.json
 
 # CSV format
-java -jar java/target/multi-db-load-tester-0.2.6.jar \
+java -jar java/target/multi-db-load-tester-0.2.9.jar \
     --db-type oracle \
     --host localhost --port 1521 --sid XEPDB1 \
     --user test --password pass \
@@ -757,11 +848,22 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 | Option              | Default | Description                                                               |
 | ------------------- | ------- | ------------------------------------------------------------------------- |
 | `--thread-count`    | 100     | Number of worker threads                                                  |
+| `--table-count`     | 1       | Number of independent workload tables                                     |
 | `--test-duration`   | 300     | Test duration (seconds)                                                   |
 | `--mode`            | full    | Operation mode                                                            |
 | `--truncate`        | false   | TRUNCATE table before test (delete data, reset sequence/ID) - **Recommended** |
+| `--preload-rows`    | 0       | Explicit-ID rows to preload per table                                     |
+| `--prepare-only`    | false   | Prepare schema/data and exit without load                                 |
+| `--update-pct`      | 20      | UPDATE percentage for read-write mode (0..100)                            |
+| `--tablespace`      | IOPS_DATA | Oracle tablespace                                                       |
+| `--io-intensive`    | false     | Cross-DB physical I/O profile with dedicated `io_test` tables; requires `read-write` |
+| `--work-unit`       | 64 with `--io-intensive` | Rows per range SELECT/UPDATE work unit (1..4096)      |
 
 > **Recommended**: Always use the `--truncate` option for consistent test results.
+
+### Log Files
+
+Logs are written under **`logs/` relative to the process working directory**. When run from `java/`, the full log is `java/logs/load_test.log` and the WARN+ log is `java/logs/load_test_error.log`; when run from the repository root, they appear under `logs/`. Daily rolling files and CSV/JSON files selected with `--output-file` can use the same directory.
 
 ### Warmup and Load Control
 
@@ -776,8 +878,8 @@ java -jar java/target/multi-db-load-tester-0.2.6.jar \
 
 | Option                       | Default | Description                                  |
 | ---------------------------- | ------- | -------------------------------------------- |
-| `--min-pool-size`            | 100     | Minimum pool size                            |
-| `--max-pool-size`            | 200     | Maximum pool size                            |
+| `--min-pool-size`            | 32 for MySQL, 100 otherwise | Minimum pool size; explicit values are honored |
+| `--max-pool-size`            | 32 for MySQL, 200 otherwise | Maximum pool size; no MySQL-specific hard cap |
 | `--max-lifetime`             | 1800    | Connection maximum lifetime (seconds, 30 min)|
 | `--leak-detection-threshold` | 60      | Leak detection threshold (seconds)           |
 | `--idle-check-interval`      | 30      | Idle connection check interval (seconds)     |
@@ -1000,6 +1102,11 @@ No warmup period. Test duration: 60 seconds
 ```
 .
 ├── README.md                          # This file
+├── CHANGELOG.md                       # Release history
+├── docs/                              # Documentation hub
+│   ├── planning/                      # Requirements, conventions, tasks, measurements
+│   ├── guides/                        # User and troubleshooting guides
+│   └── reference/                     # API and project structure
 └── java/                              # Java source
     ├── pom.xml                        # Maven build configuration
     ├── build.sh                       # Build script
@@ -1028,149 +1135,7 @@ No warmup period. Test duration: 60 seconds
 
 ## Version History
 
-### v0.2.6 (2026-06-18)
-
-**HikariCP Connection Leak Fix**
-
-- Refactored `LoadTestWorker` to borrow and release a pooled connection per transaction, instead of holding a single connection for the worker's entire lifetime
-- Eliminates HikariCP "Apparent connection leak detected" warnings under normal operation
-- The connection is released on every path (success, failure, no-data, and exception), so it never exceeds `--leak-detection-threshold`
-- DB-agnostic change in the worker loop, so it applies equally to all 7 databases (Oracle, PostgreSQL, MySQL, SQL Server, Tibero, IBM DB2, SingleStore)
-- Verified against SQL Server: 16,308 transactions, 0 errors, 0 leak warnings
-
-
-### v0.2.5 (2025-02-20)
-
-**Tibero 6 JDBC Driver Auto-Fallback**
-
-- Automatic detection of `JDBC-12030` error when connecting to Tibero 6 server, with automatic fallback to built-in Tibero 6 driver
-- Embed `tibero6-jdbc.jar` as a resource in the fat JAR (as a JAR file, not a class)
-- Automatic connection to both Tibero 6/7 servers without `--driver-path`
-- Existing `--driver-path` option remains unchanged (explicit external driver takes priority)
-- HikariCP `DriverDataSource` classloader conflict workaround: `SimpleDriverDataSource` wrapper to use drivers loaded from child-first classloader directly
-- Automatic conversion of service name URL (`@//host:port/service`) not supported by Tibero 6 to SID format (`@host:port:sid`)
-- No impact on other DBs (Oracle, PostgreSQL, MySQL, etc.)
-- Verified: 355 TPS, 0 errors against Tibero 6 server
-
-### v0.2.4 (2025-01-06)
-
-**Oracle/Tibero Service Name Connection Support**
-
-- Added `--service-name` option: Service Name format connection support for Oracle, Tibero databases
-- Can be used separately from existing `--sid` option
-- JDBC URL formats:
-  - With `--sid`: `jdbc:oracle:thin:@host:port:SID`
-  - With `--service-name`: `jdbc:oracle:thin:@//host:port/SERVICE_NAME`
-- Tibero supports the same formats
-
-**Direct JDBC URL Specification Support**
-
-- Added `--jdbc-url` option: Direct JDBC URL specification for all databases
-- Supports complex connection strings such as RAC/SCAN, TNS, SSL
-- `--host`, `--port`, `--database`, `--sid`, `--service-name` are ignored when using `--jdbc-url`
-- Supported databases: Oracle, PostgreSQL, MySQL, SQL Server, Tibero, IBM DB2, SingleStore
-
-**Usage Examples:**
-```bash
-# SID format (existing method)
-java -jar multi-db-load-tester-0.2.6.jar --db-type oracle --host localhost \
-    --port 1521 --sid ORCL --user test --password pass
-
-# Service Name format
-java -jar multi-db-load-tester-0.2.6.jar --db-type oracle --host localhost \
-    --port 1521 --service-name XEPDB1 --user test --password pass
-
-# Direct JDBC URL specification (RAC/SCAN environment)
-java -jar multi-db-load-tester-0.2.6.jar --db-type oracle \
-    --jdbc-url "jdbc:oracle:thin:@//scan-ip:1521/SERVICE" \
-    --user test --password pass
-```
-
-### v0.2.3 (2025-12-29)
-
-**SingleStore Database Support Added**
-
-- Integrated SingleStore JDBC driver (1.2.1)
-- Added `SingleStoreAdapter.java` (based on MySQL-compatible protocol)
-- Default connection pool size limit: 32
-- Added `run_singlestore_test.sh` execution script
-- Expanded supported databases from 6 to 7
-
-### v0.2.2 (2025-12-19)
-
-**Improved Result Statistics Output**
-
-- `Results` `Average TPS` output based on **excluding Warmup (Post-Warmup)**
-- `Latency` statistics aggregated/output based on **excluding Warmup**
-
-### v0.2 (2025-12-15)
-
-**Table TRUNCATE Option Added**
-
-- `--truncate`: Delete table data and reset ID/sequence before testing
-  - Oracle, Tibero, DB2: Sequence DROP/CREATE to restart from 1
-  - PostgreSQL: `TRUNCATE ... RESTART IDENTITY`
-  - MySQL: AUTO_INCREMENT auto reset
-  - SQL Server: IDENTITY auto reset
-
-**HikariCP Connection Management Improvements**
-
-- Added idle connection management options:
-  - `--idle-timeout`: Idle connection removal time (default: 30 seconds)
-  - `--keepalive-time`: Idle connection validation interval (default: 30 seconds, minimum 30 seconds)
-- Display Idle Timeout, Keepalive Time in startup settings output
-
-**DB Restart Recovery Improvements**
-
-- Workers validate with `Connection.isValid()` before using connections
-- When invalid connections are detected, immediately acquire new connections (up to 3 retries)
-- Decreased consecutive error threshold (5 → 2) and reduced wait time (500ms → 100ms)
-- Supports quick automatic recovery after DB restart
-
-**Monitoring Output Improvements**
-
-- Monitoring output changed from cumulative values to **interval-based delta (change amount)**
-  - TXN, INS, SEL, UPD, DEL, ERR: Display change amount compared to previous interval
-- Added status indicators:
-  - `[WARMUP]`: During warmup period
-  - `[RUNNING]`: During measurement period (after warmup)
-- Improved warmup period information logging:
-  - At start: Output warmup period and total test duration
-  - At end: Output `*** WARMUP COMPLETED ***` message
-- Avg TPS calculated **excluding warmup period**
-  - During warmup: Display `Avg TPS: -`
-  - After warmup: Display Post-Warmup TPS
-  - Without warmup: Display overall average TPS
-
-**Default Value Changes**
-
-- `--warmup` default: `0` → `30` (30-second warmup)
-
-**Schema Management Improvements**
-
-- **Reuse without deletion** when tables/sequences already exist
-- Message output when existing schema detected:
-  ```
-  Tibero schema already exists - reusing existing schema
-    (DROP objects manually to recreate, or use --truncate to clear data only)
-  ```
-- Applied to all DB adapters: Oracle, PostgreSQL, MySQL, SQL Server, Tibero, DB2
-
-**Bug Fixes**
-
-- Fixed Avg TPS to display normally when using `--warmup 0`
-
-### v0.1 (2025-12-14)
-
-**Initial Release**
-
-- 6 database support: Oracle, PostgreSQL, MySQL, SQL Server, Tibero, IBM DB2
-- HikariCP-based high-performance connection pooling
-- 6 operation modes: full, insert-only, select-only, update-only, delete-only, mixed
-- Warmup, Ramp-up, Rate Limiting features
-- Batch INSERT support
-- CSV/JSON result export
-- Real-time monitoring (TPS, latency P50/P95/P99)
+See [CHANGELOG.md](CHANGELOG.md) for release notes and [docs/planning/workload-plan.md](docs/planning/workload-plan.md) for detailed workload measurements and evidence logs.
 
 ---
 

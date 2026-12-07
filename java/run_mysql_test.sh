@@ -1,8 +1,8 @@
 #!/bin/bash
 # MySQL Load Test Script (HikariCP)
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-JAR_FILE="$SCRIPT_DIR/target/multi-db-load-tester-0.2.6.jar"
+SCRIPT_DIR="$(dirname "$0")"
+JAR_FILE="$SCRIPT_DIR/target/multi-db-load-tester-0.2.9.jar"
 
 # Default values - modify as needed
 MYSQL_HOST="${MYSQL_HOST:-localhost}"
@@ -12,10 +12,16 @@ MYSQL_USER="${MYSQL_USER:-root}"
 MYSQL_PASSWORD="${MYSQL_PASSWORD:-test_pass}"
 
 THREAD_COUNT="${THREAD_COUNT:-50}"
+TABLE_COUNT="${TABLE_COUNT:-1}"
 TEST_DURATION="${TEST_DURATION:-300}"
 MODE="${MODE:-full}"
-# MySQL has pool size limit of 32
-MIN_POOL_SIZE="${MIN_POOL_SIZE:-20}"
+PRELOAD_ROWS="${PRELOAD_ROWS:-0}"
+UPDATE_PCT="${UPDATE_PCT:-20}"
+PREPARE_ONLY="${PREPARE_ONLY:-false}"
+PREPARE_ONLY_ARGS=()
+if [ "$PREPARE_ONLY" = "true" ]; then PREPARE_ONLY_ARGS=(--prepare-only); fi
+# MySQL defaults to 32; explicit values are passed through
+MIN_POOL_SIZE="${MIN_POOL_SIZE:-32}"
 MAX_POOL_SIZE="${MAX_POOL_SIZE:-32}"
 
 # Check if JAR exists
@@ -47,6 +53,10 @@ java -Xms512m -Xmx2g \
     --thread-count "$THREAD_COUNT" \
     --test-duration "$TEST_DURATION" \
     --mode "$MODE" \
+    --table-count "$TABLE_COUNT" \
+    --preload-rows "$PRELOAD_ROWS" \
+    --update-pct "$UPDATE_PCT" \
+    "${PREPARE_ONLY_ARGS[@]}" \
     --min-pool-size "$MIN_POOL_SIZE" \
     --max-pool-size "$MAX_POOL_SIZE" \
     "$@"
