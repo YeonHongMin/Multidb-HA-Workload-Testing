@@ -21,6 +21,12 @@ pom.xml.releaseBackup
 pom.xml.versionsBackup
 pom.xml.next
 release.properties
+java/target/
+*.class
+
+# Local JDBC drivers (not redistributed)
+java/jre/*
+!java/jre/.gitkeep
 
 # Test results
 results/
